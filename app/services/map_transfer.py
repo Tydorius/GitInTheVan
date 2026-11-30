@@ -24,6 +24,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.linked_repo import InstalledItem, LinkedRepo
 from app.models.map import Map, MapStage, MapStageResource
+from app.services.cantrip_transfer import create_cantrip_from_data
 from app.services.resource_identity import (
     content_hash,
     join_resource_path,
@@ -671,6 +672,7 @@ def _content_of_row(res_type: str, row) -> dict:
             "execution_order": row.execution_order,
             "reserved_tokens": getattr(row, "reserved_tokens", 0) or 0,
             "user_data_prefixes": _normalize_prefixes(getattr(row, "user_data_prefixes", None)),
+            "card_edits_standing": bool(getattr(row, "card_edits_standing", False)),
             "run_driver_callable": row.run_driver_callable,
             # Position flags: a capture-stage cantrip lives or dies by its
             # pre_navigator flag, so exports must carry all of them. Not part
@@ -736,26 +738,7 @@ async def _create_resource(
         return lb.id
 
     if res_type == "cantrip":
-        from app.models.cantrip import Cantrip
-
-        c = Cantrip(
-            user_id=user_id,
-            name=content.get("name", "Imported Cantrip"),
-            description=content.get("description", ""),
-            llm_instructions=content.get("llm_instructions", ""),
-            code=content.get("code", ""),
-            timeout_ms=content.get("timeout_ms", 5000),
-            execution_order=content.get("execution_order", 10),
-            reserved_tokens=_coerce_reserved_tokens(content.get("reserved_tokens")),
-            user_data_prefixes=json.dumps(_normalize_prefixes(content.get("user_data_prefixes"))),
-            is_active=is_active,
-            run_driver_callable=content.get("run_driver_callable", False),
-            run_pre_driver=content.get("run_pre_driver", True),
-            run_pre_navigator=content.get("run_pre_navigator", False),
-            run_post_navigator=content.get("run_post_navigator", False),
-        )
-        db.add(c)
-        await db.flush()
+        c = await create_cantrip_from_data(db, user_id, content, is_active=is_active)
         return c.id
 
     if res_type in ("skill", "sample"):
@@ -975,6 +958,7 @@ def _export_content(res_type: str, content: dict) -> dict:
             "execution_order": content.get("execution_order", 10),
             "reserved_tokens": content.get("reserved_tokens", 0),
             "user_data_prefixes": content.get("user_data_prefixes", []),
+            "card_edits_standing": bool(content.get("card_edits_standing", False)),
             "run_driver_callable": content.get("run_driver_callable", True),
             "run_pre_driver": content.get("run_pre_driver", True),
             "run_pre_navigator": content.get("run_pre_navigator", False),

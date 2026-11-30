@@ -17,11 +17,24 @@ from app.services.admin import get_admin_settings
 from app.services.budget import estimate_messages_tokens, estimate_tokens
 from app.services.cantrip import _load_user_data, select_user_data_seed, test_cantrip
 from app.services.cantrip_context import build_context
-from app.services.content_guard import check_size, gate_scan_findings, log_scan_findings
+from app.services.cantrip_transfer import (
+    CantripFileError,
+    create_cantrip_from_data,
+    normalize_string_list,
+    parse_cantrip_text,
+    parse_prefixes,
+    serialize_cantrip,
+)
+from app.services.content_guard import (
+    check_size,
+    gate_scan_findings,
+    log_scan_findings,
+    sanitize_and_log,
+)
 from app.services.deno_runner import CantripExecutionError, CantripResult, CantripTimeoutError
 from app.services.dynamic_lorebook import parse_reads
 from app.services.response_tags import parse_tag_names
-from app.services.safety_scanner import MAX_CONTENT_SIZE, scan_cantrip
+from app.services.safety_scanner import MAX_CONTENT_SIZE, ScanResult, scan_cantrip
 from app.templates.cantrip_templates import get_templates
 
 logger = logging.getLogger(__name__)
@@ -59,20 +72,23 @@ async def _test_with_passenger(
 
 async def _check_and_scan_cantrip_code(
     user_id: str, code: str, cantrip_id: str = "",
-    override: bool = False,
-) -> None:
+    override: bool = False, source: str = "cantrip",
+) -> ScanResult:
     """Cantrip code is executable JavaScript — unlike text content it's never run
     through sanitize_input()'s control-char stripping (could corrupt valid source),
     only size-checked and pattern-scanned. Critical findings block the save
     unless the request explicitly overrides them. See
-    Planning/security-control-document.md.
+    Planning/security-control-document.md. Returns the scan so a caller can
+    show the non-blocking findings too; ``source`` names the route in the
+    audit trail.
     """
     admin_settings = await get_admin_settings()
     max_chars = admin_settings.max_script_size_kb * 1024
     check_size(code, max_chars, "Cantrip code")
     scan = scan_cantrip(code, max_content_size=max(MAX_CONTENT_SIZE, max_chars))
-    await log_scan_findings(user_id, scan, "cantrip", cantrip_id)
+    await log_scan_findings(user_id, scan, source, cantrip_id)
     gate_scan_findings(scan, override, "Cantrip code")
+    return scan
 
 
 class CantripCreate(BaseModel):
@@ -253,14 +269,33 @@ class SequenceTestResponse(BaseModel):
     total_token_delta: int = 0
 
 
-def _normalize_string_list(items: list[str] | None) -> list[str]:
-    """Strip, deduplicate, and cap a config string list (max 20 items, 128 chars each)."""
-    out: list[str] = []
-    for item in items or []:
-        cleaned = str(item).strip()[:128]
-        if cleaned and cleaned not in out:
-            out.append(cleaned)
-    return out[:20]
+class CantripImportRequest(BaseModel):
+    # The text of the chosen file, or a pasted script. Which kind it is is
+    # decided server-side, so the client never has to guess.
+    raw: str
+    # Names a bare script; a JSON file carries its own name.
+    filename: str = ""
+    name: str | None = None
+    # Set by a client that has already shown the scanner findings to the user
+    # and been told to proceed anyway. Not a model column.
+    override_scan: bool = False
+
+
+class ImportScanFinding(BaseModel):
+    severity: str
+    description: str
+    line: int = 0
+
+
+class CantripImportResponse(CantripResponse):
+    # "json" for a GitV cantrip file, "script" for a bare script.
+    source_format: str
+    # Every finding the scanner reported, so its warnings reach the user too.
+    scan: list[ImportScanFinding]
+
+
+# One definition of each list normalizer, shared with the file transfer path.
+_normalize_string_list = normalize_string_list
 
 
 def _normalize_reads(names: list[str] | None) -> list[str]:
@@ -270,17 +305,7 @@ def _normalize_reads(names: list[str] | None) -> list[str]:
     return _normalize_string_list(names)
 
 
-def _parse_prefixes(raw: str | None) -> list[str]:
-    """Parse stored JSON user_data_prefixes tolerantly (NULL on MySQL -> [])."""
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return _normalize_string_list([str(p) for p in parsed])
+_parse_prefixes = parse_prefixes
 
 
 def _compute_test_token_metrics(
@@ -856,33 +881,70 @@ async def export_cantrip(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
-    """Download one cantrip as JSON, in the same shape a content pack publishes.
+    """Download one cantrip as JSON, in the shape every cantrip file shares.
 
-    Export-shaped by design: local wiring (tag, is_active, run_* routing flags)
-    stays behind, because a file that travels between installs should not carry
-    it. The History panel holds full-fidelity copies for restore.
+    What travels and what stays behind is decided by ``serialize_cantrip``;
+    the same file is what Create Pack writes and Import reads. The History
+    panel holds full-fidelity copies for restore.
     """
-    import json as _json
-
     from fastapi.responses import Response
 
     c = await get_owned_or_404(db, Cantrip, cantrip_id, current_user.id, "Cantrip")
 
-    data = {
-        "name": c.name,
-        "description": c.description or "",
-        "llm_instructions": c.llm_instructions or "",
-        "code": c.code or "",
-        "reserved_tokens": getattr(c, "reserved_tokens", 0) or 0,
-        "user_data_prefixes": _parse_prefixes(getattr(c, "user_data_prefixes", None)),
-        "card_edits_standing": bool(getattr(c, "card_edits_standing", False)),
-        "author": "",
-        "version": "1.0.0",
-        "updated": c.updated_at.isoformat() if c.updated_at else "",
-    }
     slug = c.name.lower().replace(" ", "_")[:64] or "cantrip"
     return Response(
-        content=_json.dumps(data, ensure_ascii=False, indent=2),
+        content=json.dumps(serialize_cantrip(c), ensure_ascii=False, indent=2),
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="{slug}.json"'},
+    )
+
+
+@router.post("/import", response_model=CantripImportResponse, status_code=status.HTTP_201_CREATED)
+async def import_cantrip(
+    req: CantripImportRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+):
+    """Create a cantrip from a GitV cantrip file or a bare script.
+
+    The result is always inactive and never public: a file is someone else's
+    code until the user has read it. The code is always scanned; critical
+    findings block unless the request overrides them after being shown. No
+    setting in the file can fail the import -- an unreadable one becomes its
+    default.
+    """
+    try:
+        parsed = parse_cantrip_text(req.raw, req.filename)
+    except CantripFileError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
+
+    data = dict(parsed.data)
+    # An explicit name wins, then the file's own, then the chosen file's name.
+    data["name"] = (req.name or "").strip() or str(data.get("name") or "").strip() or parsed.file_name
+
+    # Order matters on SQLite. The scanner logs on its own session, so this
+    # must run while the request's session holds no write: a flushed audit
+    # row from the sanitizer below would keep the database locked against
+    # that second writer until the busy timeout failed the request.
+    scan = await _check_and_scan_cantrip_code(
+        current_user.id, data["code"], override=req.override_scan, source="cantrip_import",
+    )
+
+    # The text fields reach the screen or the LLM; the code never goes through
+    # the sanitizer (rule 18).
+    for field in ("name", "description", "llm_instructions"):
+        data[field] = await sanitize_and_log(
+            db, current_user.id, str(data.get(field) or ""), "cantrip_import"
+        )
+
+    cantrip = await create_cantrip_from_data(db, current_user.id, data, is_active=False)
+    await db.commit()
+    await db.refresh(cantrip)
+    return CantripImportResponse(
+        **_cantrip_to_response(cantrip).model_dump(),
+        source_format=parsed.source_format,
+        scan=[
+            ImportScanFinding(severity=f.severity, description=f.description, line=f.line)
+            for f in scan.findings
+        ],
     )

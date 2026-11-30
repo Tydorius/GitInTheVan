@@ -4,8 +4,10 @@ The packs subsystem had no tests at all. These cover the parts that decide
 whether a user ends up with one dice cantrip or a dozen, and whether code that
 arrives inside a map is examined as closely as code installed directly.
 """
+import io
 import json
 import shutil
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -845,3 +847,75 @@ class TestRepoAutoDiscovery:
         # use, so it proves scanner/map linkage but not map completeness --
         # anchor the shipped regression folder explicitly.
         assert found["memory_rules/one.json"] == "memory_rule"
+
+
+# ---------------------------------------------------------------------------
+# Cantrip settings through packs (0.53.0)
+#
+# The pack installer kept the field list it was written with, so three columns
+# added later (reserved_tokens, user_data_prefixes, card_edits_standing) were
+# dropped on the way back in, and Create Pack left them out of the file.
+# ---------------------------------------------------------------------------
+
+
+class TestCantripSettingsSurvivePacks:
+    # Every setting a cantrip file carries, each at a value that differs from
+    # its default so a field silently reset cannot pass as preserved.
+    FULL = {
+        "name": "Dice Roller", "description": "Rolls dice",
+        "llm_instructions": "Call this to roll dice.", "code": DICE_CODE,
+        "reserved_tokens": 123, "user_data_prefixes": ["kok:"],
+        "card_edits_standing": True, "timeout_ms": 4321, "execution_order": 7,
+        "run_pre_driver": False, "run_driver_callable": True,
+        "run_pre_navigator": True, "run_post_navigator": True,
+    }
+
+    async def _source(self, client):
+        resp = await client.post("/api/cantrips", json=self.FULL)
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    @classmethod
+    def _settings(cls, row):
+        return {k: row.get(k) for k in cls.FULL if k != "name"}
+
+    async def _installed_copy(self, client, source_id):
+        rows = (await client.get("/api/cantrips")).json()["cantrips"]
+        copies = [r for r in rows if r["id"] != source_id]
+        assert len(copies) == 1, "the install must have created exactly one cantrip"
+        return copies[0]
+
+    @pytest.mark.asyncio
+    async def test_an_exported_file_installs_with_every_setting(self, admin_client, local_repo):
+        client, _, _ = admin_client
+        source = await self._source(client)
+        exported = (await client.get(f"/api/cantrips/{source['id']}/export")).json()
+        local_repo.write("cantrips/exported.json", exported)
+
+        repo_id = await _link_repo(client, local_repo)
+        await _install(client, repo_id, "cantrips/exported.json")
+
+        installed = await self._installed_copy(client, source["id"])
+        assert self._settings(installed) == self._settings(self.FULL)
+        assert installed["is_active"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_created_pack_writes_every_setting_and_installs_it_back(
+        self, admin_client, local_repo
+    ):
+        client, _, _ = admin_client
+        source = await self._source(client)
+        resp = await client.post("/api/packs/create", json={
+            "pack_name": "Probe Pack", "resources": [{"type": "cantrip", "id": source["id"]}],
+        })
+        assert resp.status_code == 200, resp.text
+        zf = zipfile.ZipFile(io.BytesIO(resp.content))
+        packed = json.loads(zf.read(next(n for n in zf.namelist() if n.startswith("cantrips/"))))
+        assert self._settings(packed) == self._settings(self.FULL)
+
+        local_repo.write("cantrips/packed.json", packed)
+        repo_id = await _link_repo(client, local_repo)
+        await _install(client, repo_id, "cantrips/packed.json")
+
+        installed = await self._installed_copy(client, source["id"])
+        assert self._settings(installed) == self._settings(self.FULL)

@@ -19,6 +19,7 @@ from app.models.user import User
 from app.models.verification import VerificationRule
 from app.services import snapshots
 from app.services.admin import get_admin_settings
+from app.services.cantrip_transfer import create_cantrip_from_data, serialize_cantrip
 from app.services.content_guard import (
     check_size,
     gate_scan_findings,
@@ -958,13 +959,9 @@ async def _serialize_resource(
         obj = result.scalar_one_or_none()
         if not obj:
             return None, "", {}
-        data = {
-            "name": obj.name, "description": obj.description or "",
-            "llm_instructions": obj.llm_instructions or "",
-            "code": obj.code or "",
-            "author": "", "version": "1.0.0",
-            "updated": obj.created_at.isoformat() if obj.created_at else "",
-        }
+        # The file the per-object Export downloads, so a packed cantrip keeps
+        # everything an exported one does.
+        data = serialize_cantrip(obj)
         slug = _safe_slug(obj.name, "cantrip")
         return data, f"cantrips/{slug}.json", {"path": f"cantrips/{slug}.json", "type": "cantrip", **data}
 
@@ -1101,19 +1098,10 @@ async def _create_local_resource(
     admin_settings = await get_admin_settings()
 
     if resource_type == "cantrip":
-        code = data.get("code", "") or ""
-        check_size(code, admin_settings.max_script_size_kb * 1024, "Cantrip code")
-        cantrip = Cantrip(
-            user_id=user_id,
-            name=data.get("name", "Imported"),
-            description=data.get("description", ""),
-            llm_instructions=data.get("llm_instructions", ""),
-            code=code,
-            is_active=False,
-            is_public=False,
+        check_size(
+            str(data.get("code") or ""), admin_settings.max_script_size_kb * 1024, "Cantrip code"
         )
-        db.add(cantrip)
-        await db.flush()
+        cantrip = await create_cantrip_from_data(db, user_id, data, is_active=False)
         return cantrip.id
 
     if resource_type == "lorebook":

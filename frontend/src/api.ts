@@ -599,6 +599,23 @@ export interface Cantrip {
 export type CantripCreate = Partial<Cantrip> & { name: string }
 export type CantripUpdate = Partial<Cantrip>
 
+export interface CantripImportRequest {
+  /** The text of the chosen file, or a pasted script. The server decides which it is. */
+  raw: string
+  /** Names a bare script; a JSON file carries its own name. */
+  filename?: string
+  /** Overrides the name the file would otherwise get. */
+  name?: string
+  override_scan?: boolean
+}
+
+export interface CantripImportResponse extends Cantrip {
+  /** `json` for a GitInTheVan cantrip file, `script` for a bare script. */
+  source_format: 'json' | 'script'
+  /** Every scanner finding, so non-blocking warnings reach the user too. */
+  scan: { severity: string; description: string; line: number }[]
+}
+
 export interface CantripTestResponse {
   error?: string | null
   scenario?: string
@@ -841,6 +858,8 @@ export const api = {
   duplicateCantrip: (id: string) =>
     request<Cantrip>(`/api/cantrips/${id}/duplicate`, { method: 'POST' }),
   exportCantrip: cantripsCrud.export,
+  importCantrip: (data: CantripImportRequest) =>
+    request<CantripImportResponse>('/api/cantrips/import', { method: 'POST', body: JSON.stringify(data) }),
   testCantripById: (id: string, data: any) =>
     request<CantripTestResponse>(`/api/cantrips/${id}/test`, { method: 'POST', body: JSON.stringify(data) }),
   testCantripSequence: (data: any) =>

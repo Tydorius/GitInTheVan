@@ -430,6 +430,29 @@ Each cantrip card shows:
 
 **Duplicate** copies the cantrip — code, instructions, positions, tag, timeout, budget weight, reserved tokens, lorebook reads, response tags and `user_data` prefixes — into a new cantrip named `... (Copy)` that starts **inactive**, then opens it for editing.
 
+**Export** downloads the cantrip as JSON: its code, description, LLM instructions, pipeline positions, execution order, timeout, reserved tokens, user data prefixes and the standing-card-edits setting. It does not include the tag, the Active or Public state, lorebook reads or response tags, because those belong to the install it came from.
+
+### Importing Cantrips
+
+![Import Cantrip](media/gitv-cantrips-import.png)
+
+*The Import dialog with a script file loaded, captured 2026-11-30.*
+
+Click **Import** in the Cantrips page header to bring a cantrip in from a file:
+
+1. **Load from File**: choose a GitInTheVan cantrip export, a `cantrips/*.json` pack file, or a JanitorAI script (`.js`).
+2. **Or paste** the script, or the file's JSON, into the box.
+3. Read the line under the box. It says what you are importing and what it will be named. **Check Syntax** runs the same syntax check as the editor.
+4. **Name** is optional and overrides the name in the file. A script file is named after the file (`Dice Roller.js` becomes "Dice Roller"); a pasted script with no name becomes "Imported Cantrip".
+5. Click **Import**. The new cantrip opens for editing, so you can rename it or change anything else.
+
+- **Imported cantrips start inactive and private.** Review the code, then turn it on.
+- **The code is always safety-scanned**, whichever format it arrived as. Critical findings block the import until you choose to proceed anyway; warnings are shown after the import.
+- **Nothing in a file can make the import fail.** A position, timeout or other setting this version does not recognise becomes its default. A bare script carries no position, so it runs Pre-Driver until you set one.
+- **A file that is JSON but not a cantrip file** (a lorebook export, for instance) is refused with a reason rather than imported as code.
+
+To install from a git repository or a linked folder, use [Content Packs](#content-packs) instead. A cantrip keeps its reserved tokens, user data prefixes and standing-card-edits setting through a pack as well as through Import.
+
 The card footer displays the active pipeline positions, execution order, and timeout.
 
 ### Cantrip Tester

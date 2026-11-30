@@ -2,6 +2,33 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.53.0] - 2026-11-30
+
+Cantrip import release. A cantrip could be exported but never imported back. The Cantrips page now has an **Import** button that takes a GitInTheVan cantrip export, a pack file or a bare JanitorAI script; exports carry the cantrip's pipeline positions; and three settings that were silently dropped on the way through a content pack now survive every path.
+
+### Added
+
+- **Cantrip Import** (`POST /api/cantrips/import`; Cantrips page → **Import**):
+  - Accepts a GitInTheVan cantrip export, a `cantrips/*.json` pack file, or a bare script — a JanitorAI `.js` file has no JSON wrapper. Which one the text is gets decided server-side, so the same box takes a chosen file or a pasted script.
+  - A bare script is kept byte for byte and named after its file (`Dice Roller.js` becomes "Dice Roller"). The **Name** field is optional and overrides it, and the import opens the new cantrip for editing so anything can be changed afterwards.
+  - Every import arrives **inactive and private**, whatever the file says.
+  - The code is **always** safety-scanned, in either format. Critical findings block until the user overrides after seeing them (the existing `override_scan` flow); non-blocking warnings are shown after the import.
+  - **No setting in a file can fail an import.** An unreadable position flag, timeout, execution order, reserved-token count, user-data prefix list or standing-edits flag becomes its default, so a file from an older or newer version imports rather than being refused. A file that is valid JSON of some other kind (a lorebook export chosen by mistake) is refused with a reason.
+  - `name`, `description` and `llm_instructions` are sanitized on the way in; the code never is.
+  - The dialog shows what will be imported and what it will be named, and **Check Syntax** runs the editor's syntax check before anything is stored.
+
+### Changed
+
+- **Cantrip exports now carry the pipeline positions, timeout and execution order.** `GET /api/cantrips/{id}/export` used to leave the four `run_*` flags, `timeout_ms` and `execution_order` behind by design (0.30.0), so a Pre- or Post-Navigator cantrip exported from one install arrived on another as Pre-Driver only. The map exporter had already taken the opposite position. `tag`, Active and Public still stay behind — arriving content does not switch itself on — as do lorebook reads and response tags (they name the exporting user's objects) and `budget_weight`.
+- **One cantrip file shape everywhere** (new `app/services/cantrip_transfer.py`). Per-object Export, Create Pack, map export, the pack installer, map import and the new Import share one serializer and one row builder instead of six hand-kept field lists.
+- **Create Pack's cantrip files are now the per-object export**, so their `updated` stamp is the cantrip's last update rather than its creation time.
+- **A pack cantrip file with no readable name** is named "Imported Cantrip" (it was "Imported" when the key was absent).
+
+### Fixed
+
+- **Three cantrip settings were dropped on the way through a content pack.** The pack installer still had the field list it was written with, so `reserved_tokens`, `user_data_prefixes` and `card_edits_standing` — added in 0.45.0 and 0.50.0 — reached an export and were discarded on install. A blank `user_data_prefixes` means *every* `user_data` key, so a cantrip shared as scoped came back with access to the whole store (it did still arrive inactive). Create Pack left the same three out of its zip files. Both carry them now.
+- **Map export dropped `card_edits_standing`** from embedded cantrips, and map import did not restore it. Both fixed.
+
 ## [0.52.1] - 2026-11-26
 
 Resource duplication (Endpoints, Cantrips, Lorebooks, Maps) and backend housekeeping release: lets users one-click duplicate endpoints (preserving the real stored API key and curated per-model parameters) as well as cantrips, lorebooks (with entries), and maps (with stages and resources), scopes `user_data_prefixes` in the single-run Cantrip Tester, fixes no-op `history_control` accounting, validates `regex_pattern` on verification-rule snapshot restore, and removes dormant `forward_llm_chain()` parameters.

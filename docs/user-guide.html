@@ -412,6 +412,27 @@ verification judge and the verification retry.</p>
 - <strong>Test</strong>: Open the cantrip tester
 - <strong>Edit</strong> / <strong>Duplicate</strong> / <strong>History</strong> / <strong>Export</strong> (download as JSON) / <strong>Delete</strong></p>
 <p><strong>Duplicate</strong> copies the cantrip — code, instructions, positions, tag, timeout, budget weight, reserved tokens, lorebook reads, response tags and <code>user_data</code> prefixes — into a new cantrip named <code>... (Copy)</code> that starts <strong>inactive</strong>, then opens it for editing.</p>
+<p><strong>Export</strong> downloads the cantrip as JSON: its code, description, LLM instructions, pipeline positions, execution order, timeout, reserved tokens, user data prefixes and the standing-card-edits setting. It does not include the tag, the Active or Public state, lorebook reads or response tags, because those belong to the install it came from.</p>
+<h3 id="importing-cantrips">Importing Cantrips</h3>
+<p><img alt="Import Cantrip" src="media/gitv-cantrips-import.png"></p>
+<p><em>The Import dialog with a script file loaded, captured 2026-11-30.</em></p>
+<p>Click <strong>Import</strong> in the Cantrips page header to bring a cantrip in from a file:</p>
+<ol>
+<li><strong>Load from File</strong>: choose a GitInTheVan cantrip export, a <code>cantrips/*.json</code> pack file, or a JanitorAI script (<code>.js</code>).</li>
+<li><strong>Or paste</strong> the script, or the file's JSON, into the box.</li>
+<li>Read the line under the box. It says what you are importing and what it will be named. <strong>Check Syntax</strong> runs the same syntax check as the editor.</li>
+<li><strong>Name</strong> is optional and overrides the name in the file. A script file is named after the file (<code>Dice Roller.js</code> becomes "Dice Roller"); a pasted script with no name becomes "Imported Cantrip".</li>
+<li>
+<p>Click <strong>Import</strong>. The new cantrip opens for editing, so you can rename it or change anything else.</p>
+</li>
+<li>
+<p><strong>Imported cantrips start inactive and private.</strong> Review the code, then turn it on.</p>
+</li>
+<li><strong>The code is always safety-scanned</strong>, whichever format it arrived as. Critical findings block the import until you choose to proceed anyway; warnings are shown after the import.</li>
+<li><strong>Nothing in a file can make the import fail.</strong> A position, timeout or other setting this version does not recognise becomes its default. A bare script carries no position, so it runs Pre-Driver until you set one.</li>
+<li><strong>A file that is JSON but not a cantrip file</strong> (a lorebook export, for instance) is refused with a reason rather than imported as code.</li>
+</ol>
+<p>To install from a git repository or a linked folder, use <a href="#content-packs">Content Packs</a> instead. A cantrip keeps its reserved tokens, user data prefixes and standing-card-edits setting through a pack as well as through Import.</p>
 <p>The card footer displays the active pipeline positions, execution order, and timeout.</p>
 <h3 id="cantrip-tester">Cantrip Tester</h3>
 <p><img alt="Cantrip Test Panel" src="media/gitv-cantrips-test-example.png"></p>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api, withScanOverride } from '../api'
+  import type { CantripImportResponse } from '../api'
   import SnapshotHistoryModal from '../lib/SnapshotHistoryModal.svelte'
   import { downloadJson } from '../lib/download'
   import { onMount } from 'svelte'
@@ -128,6 +129,7 @@
     editingId = null
     validationStatus = null
     errorLine = null
+    notice = null
   }
 
   function startEdit(s: any) {
@@ -319,6 +321,105 @@
       downloadJson(data, `${data.name || 'cantrip'}.json`)
     } catch (e: any) { error = e.message }
   }
+
+  // Import: a GitInTheVan cantrip export, a pack file, or a bare script. The
+  // server decides which one the text is; the hint under the editor only
+  // previews that decision.
+  type ImportInfo = { format: 'json' | 'script'; name: string; code: string } | { error: string }
+
+  let showImport = false
+  let importing = false
+  let importRaw = ''
+  let importFilename = ''
+  let importName = ''
+  let importInfo: ImportInfo | null = null
+  let importSyntax: { valid: boolean; error: string | null } | null = null
+  let checkingImport = false
+  // Set after an import: what arrived, and anything the scanner flagged.
+  let notice: { kind: 'warn' | 'success'; text: string } | null = null
+
+  function importFileStem(filename: string): string {
+    const base = filename.replace(/\\/g, '/').split('/').pop() || ''
+    return base.replace(/\.[^.]*$/, '').trim()
+  }
+
+  function inspectImport(text: string, filename: string): ImportInfo | null {
+    const body = text.replace(/^\uFEFF/, '').trim()
+    if (!body) return null
+    const script: ImportInfo = { format: 'script', name: importFileStem(filename), code: text }
+    if (body[0] !== '{' && body[0] !== '[') return script
+    let data: any
+    try { data = JSON.parse(body) }
+    catch {
+      return /"code"\s*:/.test(body)
+        ? { error: 'This looks like a JSON cantrip file but is not valid JSON' }
+        : script
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data) && typeof data.code === 'string') {
+      return { format: 'json', name: String(data.name || '').trim() || importFileStem(filename), code: data.code }
+    }
+    return { error: 'This JSON has no "code" field, so it is not a cantrip file' }
+  }
+
+  function openImport() {
+    importRaw = ''; importFilename = ''; importName = ''
+    importSyntax = null; notice = null
+    showImport = true
+  }
+
+  function handleImportFile(e: Event) {
+    const file = (e.target as HTMLInputElement).files?.[0]
+    if (!file) return
+    importFilename = file.name
+    const reader = new FileReader()
+    reader.onload = () => { importRaw = reader.result as string; importSyntax = null }
+    reader.readAsText(file)
+  }
+
+  async function checkImportSyntax() {
+    if (!importInfo || 'error' in importInfo) return
+    checkingImport = true; importSyntax = null
+    try { importSyntax = await api.validateCantrip(importInfo.code) }
+    catch (e: any) { importSyntax = { valid: false, error: e.message } }
+    finally { checkingImport = false }
+  }
+
+  async function handleImport() {
+    if (importing || !importRaw.trim()) return
+    error = ''
+    importing = true
+    try {
+      // withScanOverride is typed as Promise<any>, so the result is typed here.
+      const imported = (await withScanOverride((overrideScan: boolean) =>
+        api.importCantrip({
+          raw: importRaw,
+          filename: importFilename || undefined,
+          name: importName.trim() || undefined,
+          override_scan: overrideScan,
+        }),
+      )) as CantripImportResponse
+      showImport = false
+      importRaw = ''; importFilename = ''; importName = ''; importSyntax = null
+      await withScroll(load)
+      const findings: CantripImportResponse['scan'] = imported.scan || []
+      const warnings = findings.filter((f) => f.severity !== 'critical')
+      const flagged = warnings.map((f) => `${f.description}${f.line ? ` (line ${f.line})` : ''}`).join('; ')
+      notice = warnings.length
+        ? { kind: 'warn', text: `Imported "${imported.name}" inactive. The safety scanner reported ${warnings.length} warning${warnings.length === 1 ? '' : 's'}: ${flagged}. Review the code before turning it on.` }
+        : { kind: 'success', text: `Imported "${imported.name}" inactive. Review it, then turn it on.` }
+      // Opens for editing: the name, and anything else, can be changed now.
+      const fresh = cantrips.find((c: any) => c.id === imported.id) || imported
+      startEdit(fresh)
+    } catch (e: any) {
+      error = e.message || 'Import failed'
+    } finally {
+      importing = false
+    }
+  }
+
+  // The reactive statement must name its inputs: a dependency read only inside
+  // a called function is not tracked.
+  $: importInfo = showImport ? inspectImport(importRaw, importFilename) : null
 </script>
 
 <div class="page-header">
@@ -330,6 +431,7 @@
     <button onclick={() => { loadTemplates(); showTemplates = !showTemplates; }}>Templates</button>
     <button onclick={() => { showTest = !showTest; testResults = null; }}>Test Panel</button>
     <button onclick={() => { showSequence = !showSequence; seqResults = null; }}>Sequence Tester</button>
+    <button onclick={openImport}>Import</button>
     <button class="primary" onclick={() => { resetForm(); showForm = true; }}>+ Add Cantrip</button>
   </div>
 </div>
@@ -514,7 +616,7 @@
 
 {#if loading}<div class="loading">Loading...</div>
 {:else if cantrips.length === 0 && !showForm}
-  <div class="empty-state">No cantrips configured.</div>
+  <div class="empty-state">No cantrips configured. Click "+ Add Cantrip" or "Import" to get started.</div>
 {:else}
   {#each cantrips as s}
     <div class="card" data-scroll-anchor={s.id}>
@@ -576,6 +678,7 @@
     <div class="modal" style="width: 700px;">
       <h3>{editingId ? 'Edit Cantrip' : 'Add Cantrip'}</h3>
       {#if error}<div class="error-msg">{error}</div>{/if}
+      {#if notice}<div class={notice.kind === 'warn' ? 'warn-msg' : 'success-msg'}>{notice.text}</div>{/if}
       <form onsubmit={(e) => { e.preventDefault(); handleSubmit(); }}>
         <div class="form-row">
           <div class="form-group">
@@ -704,6 +807,65 @@
         <div class="modal-actions">
           <button type="button" onclick={() => { showForm = false; resetForm(); }}>Cancel</button>
           <button type="submit" class="primary">{editingId ? 'Update' : 'Create'}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- Import Modal -->
+{#if showImport}
+  <div class="modal-overlay" role="dialog" tabindex="-1" onclick={(e) => { if (e.target === e.currentTarget) showImport = false; }}>
+    <div class="modal" style="width: 700px;">
+      <h3>Import Cantrip</h3>
+      {#if error}<div class="error-msg">{error}</div>{/if}
+      <form onsubmit={(e) => { e.preventDefault(); handleImport(); }}>
+        <div class="form-group">
+          <label for="imp-file">Load from File</label>
+          <input id="imp-file" type="file" accept=".json,.js,application/json,text/javascript" style="padding: 4px;" onchange={handleImportFile} />
+        </div>
+        <p style="color: var(--text-dim); font-size: 12px; margin-bottom: 12px;">
+          A GitInTheVan cantrip export or pack file (JSON), or a JanitorAI script (.js). Or paste the script below.
+        </p>
+        <div class="form-group">
+          <label for="imp-code">Cantrip File or Script</label>
+          <CodeEditor id="imp-code" bind:value={importRaw} language="javascript" minHeight="220px" placeholder={'Paste a cantrip JSON file or a JavaScript script here'} />
+          <div style="margin-top: 8px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <button type="button" onclick={checkImportSyntax} disabled={checkingImport || !importInfo || 'error' in importInfo} style="font-size: 12px; padding: 4px 12px;">
+              {checkingImport ? 'Checking...' : 'Check Syntax'}
+            </button>
+            {#if importSyntax}
+              {#if importSyntax.valid}
+                <span style="color: var(--success); font-size: 12px;">✓ Valid syntax</span>
+              {:else}
+                <span style="color: var(--danger); font-size: 12px;">✗ {importSyntax.error}</span>
+              {/if}
+            {/if}
+          </div>
+          {#if importInfo}
+            {#if 'error' in importInfo}
+              <p style="color: var(--danger); font-size: 12px; margin-top: 8px;">✗ {importInfo.error}</p>
+            {:else}
+              <p style="color: var(--text-dim); font-size: 12px; margin-top: 8px;">
+                {#if importInfo.format === 'json'}GitInTheVan cantrip file{:else}Script, which runs Pre-Driver until you set its positions{/if}
+                — will be imported as "<strong>{importName.trim() || importInfo.name || 'Imported Cantrip'}</strong>".
+              </p>
+            {/if}
+          {/if}
+        </div>
+        <div class="form-group">
+          <label for="imp-name">Name (optional, overrides the name in the file)</label>
+          <input id="imp-name" autocomplete="off" bind:value={importName}
+            placeholder={(importInfo && !('error' in importInfo) && importInfo.name) || 'Imported Cantrip'} />
+        </div>
+        <p style="color: var(--text-dim); font-size: 12px; margin-bottom: 12px;">
+          The code is always safety-scanned. Imported cantrips start <strong>inactive</strong> and private.
+        </p>
+        <div class="modal-actions">
+          <button type="button" onclick={() => showImport = false}>Cancel</button>
+          <button type="submit" class="primary" disabled={importing || !importRaw.trim() || (importInfo !== null && 'error' in importInfo)}>
+            {importing ? 'Importing...' : 'Import'}
+          </button>
         </div>
       </form>
     </div>
