@@ -8,6 +8,8 @@ in the routers so it's clear what's actually being checked for each field.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +29,59 @@ def check_size(text: str, max_chars: int, resource_label: str) -> None:
         )
 
 
+@dataclass
+class SanitizeFlags:
+    """What the sanitizer found, held back until it is safe to record it.
+
+    ``log_scan_findings`` writes on a session of its own. On a file-backed
+    SQLite database a write left open on the request's session locks that
+    second writer out until the busy timeout fails the request with
+    ``database is locked``. An audit row flushed by the sanitizer is such a
+    write, so any guard sequence that scans after it sanitizes has to
+    sanitize first, let the scanner log and the gate decide, and only then
+    write these rows. Scanning still reads the sanitized text, which is the
+    stronger check: stripping control characters is what makes
+    ``<scr\\x00ipt>`` visible to the scanner.
+    """
+
+    # (target_type, target_id, details), one row per flagged field.
+    rows: list[tuple[str, str, str]] = field(default_factory=list)
+
+    def extend(self, other: SanitizeFlags) -> None:
+        self.rows.extend(other.rows)
+
+
+async def sanitize_text(text: str, target_type: str, target_id: str = "") -> tuple[str, SanitizeFlags]:
+    """The sanitizing half of ``sanitize_and_log``, writing nothing.
+
+    Returns the text with its control characters stripped, plus the findings
+    for ``log_sanitize_flags`` to record later.
+    """
+    blocklist = await get_url_blocklist()
+    result = sanitization.sanitize_input(text, blocklist)
+    flags = SanitizeFlags()
+    if result.flagged:
+        flags.rows.append((
+            target_type, target_id,
+            "; ".join(f"{f.kind}: {f.detail}" for f in result.findings),
+        ))
+    return result.text, flags
+
+
+async def log_sanitize_flags(
+    db: AsyncSession, user_id: str, flags: SanitizeFlags, ip_address: str = ""
+) -> None:
+    """Record what ``sanitize_text`` found, on the caller's session.
+
+    Call it once no later guard in the request will write on a session of its
+    own -- see ``SanitizeFlags``.
+    """
+    for target_type, target_id, details in flags.rows:
+        await log_action(
+            db, user_id, "content_sanitize_flag", target_type, target_id, details, ip_address,
+        )
+
+
 async def sanitize_and_log(
     db: AsyncSession,
     user_id: str,
@@ -38,15 +93,14 @@ async def sanitize_and_log(
     """Strip control characters and flag zero-width/URL/injection findings to the
     audit log. Returns the (possibly control-char-stripped) text — see
     app.services.sanitization.sanitize_input for what is and isn't altered.
+
+    Writes its audit row at once, so a caller that goes on to log a safety
+    scan through ``log_scan_findings`` must use ``sanitize_text`` and
+    ``log_sanitize_flags`` around the scan instead.
     """
-    blocklist = await get_url_blocklist()
-    result = sanitization.sanitize_input(text, blocklist)
-    if result.flagged:
-        details = "; ".join(f"{f.kind}: {f.detail}" for f in result.findings)
-        await log_action(
-            db, user_id, "content_sanitize_flag", target_type, target_id, details, ip_address,
-        )
-    return result.text
+    cleaned, flags = await sanitize_text(text, target_type, target_id)
+    await log_sanitize_flags(db, user_id, flags, ip_address)
+    return cleaned
 
 
 async def log_scan_findings(

@@ -39,12 +39,9 @@ from app.models.conversation_dynamic_lorebook import ConversationDynamicLorebook
 from app.models.conversation_lorebook_binding import ConversationLorebookBinding
 from app.models.lorebook import Lorebook
 from app.models.lorebook_entry import LorebookEntry
+from app.services.content_guard import SanitizeFlags, log_sanitize_flags
 from app.services.lorebook import MatchedEntry, parse_json_list
-from app.services.lorebook_writes import (
-    enforce_lorebook_size,
-    sanitize_entry_content,
-    scan_entry,
-)
+from app.services.lorebook_writes import guard_entry_content
 
 logger = logging.getLogger(__name__)
 
@@ -366,30 +363,26 @@ async def _run_content_guards(
     added_chars: int,
     exclude_entry_id: str | None = None,
     scan_name: str = "",
-) -> str:
+) -> tuple[str, SanitizeFlags]:
     """sanitize -> size -> scan, the lexicon order. Returns the refusal
-    reason ("" when the op may proceed); ``fields['content']`` is replaced
-    with the sanitized text in place. Only runs when the op changes content;
-    unchanged content already passed these guards when it was written."""
+    reason ("" when the op may proceed) and the sanitizer's findings, which
+    the caller writes in phase B (``content_guard.SanitizeFlags``).
+    ``fields['content']`` is replaced with the sanitized text in place. Only
+    runs when the op changes content; unchanged content already passed these
+    guards when it was written."""
     if "content" not in fields:
-        return ""
-    fields["content"] = await sanitize_entry_content(
-        db, user_id, lorebook_id, fields["content"]
-    )
+        return "", SanitizeFlags()
     try:
-        await enforce_lorebook_size(
-            db,
-            lorebook_id,
-            len(fields["content"]) + max(0, added_chars),
-            exclude_entry_id=exclude_entry_id,
+        content, scan, flags = await guard_entry_content(
+            db, user_id, lorebook_id, scan_name or fields.get("name") or "",
+            fields["content"], added_chars=added_chars, exclude_entry_id=exclude_entry_id,
         )
     except HTTPException as exc:
-        return f"size limit: {exc.detail}"
-    scan = await scan_entry(user_id, scan_name or fields.get("name") or "",
-                            fields["content"], lorebook_id)
+        return f"size limit: {exc.detail}", SanitizeFlags()
+    fields["content"] = content
     if not scan.safe:
-        return "refused by safety scan"
-    return ""
+        return "refused by safety scan", flags
+    return "", flags
 
 
 async def apply_ops(
@@ -435,6 +428,10 @@ async def apply_ops(
     # so a second add for the same entry must find the staged step, not the
     # table (add upserts by name; last write wins).
     staged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    # The sanitizer's audit rows for the whole batch. They are writes on this
+    # session, so they wait for phase B: flushing one here would lock the
+    # scanner's own session out for every later op (SanitizeFlags).
+    sanitize_flags = SanitizeFlags()
 
     async def resolve(name: str, tag: str = "") -> str:
         if name in resolved:
@@ -508,11 +505,12 @@ async def apply_ops(
                 if lorebook_id and fields.get("name")
                 else None
             )
-            reason = await _run_content_guards(
+            reason, op_flags = await _run_content_guards(
                 db, user_id, lorebook_id, fields,
                 pending_chars.get(book_key, 0),
                 exclude_entry_id=existing.id if existing else None,
             )
+            sanitize_flags.extend(op_flags)
             if reason:
                 outcomes.append({"op": "add", "book": name, "outcome": "refused", "reason": reason})
                 continue
@@ -547,12 +545,13 @@ async def apply_ops(
                 continue
             # Guards check only what changes: content that is not being
             # rewritten already passed them when it was written.
-            reason = await _run_content_guards(
+            reason, op_flags = await _run_content_guards(
                 db, user_id, lorebook_id, fields,
                 pending_chars.get(book_key, 0),
                 exclude_entry_id=existing.id if existing else None,
                 scan_name=(existing.name if existing else "") or ref,
             )
+            sanitize_flags.extend(op_flags)
             if reason:
                 outcomes.append({"op": "update", "book": name, "outcome": "refused", "reason": reason})
                 continue
@@ -599,6 +598,7 @@ async def apply_ops(
     # now, and one commit at the end lands snapshots and audit rows with it.
     # All attribute reads happen before the commit (async sessions expire
     # objects on commit, and a lazy refresh off the event loop would raise).
+    await log_sanitize_flags(db, user_id, sanitize_flags)
     book_name_by_id: dict[str, str] = {}
     descriptions = {
         str(o.get("book")): str(o.get("description") or "")[:2000]

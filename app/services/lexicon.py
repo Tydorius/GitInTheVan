@@ -38,14 +38,10 @@ from app.models.user_settings import UserSettings
 from app.services import snapshots
 from app.services.admin import get_admin_settings
 from app.services.cantrip import test_cantrip
-from app.services.content_guard import check_size, log_scan_findings
+from app.services.content_guard import check_size, log_sanitize_flags, log_scan_findings
 from app.services.deno_runner import validate_cantrip_syntax
 from app.services.llm_params import apply_to_body, parse_params, resolve
-from app.services.lorebook_writes import (
-    enforce_lorebook_size,
-    sanitize_entry_content,
-    scan_entry,
-)
+from app.services.lorebook_writes import guard_entry_content
 from app.services.safety_scanner import scan_cantrip
 
 logger = logging.getLogger(__name__)
@@ -380,17 +376,20 @@ async def _upsert_lexicon_entry(
 
         # Guards run before anything is constructed: a refused or oversize
         # entry must leave no half-created lorebook behind (design: no
-        # blank-first creation).
-        content = await sanitize_entry_content(db, user_id, binding.lorebook_id if binding else "", fields["content"])
+        # blank-first creation). The sanitizer's audit row waits until the
+        # scanner has logged on its own session (content_guard.SanitizeFlags).
         exclude_id = existing_entry.id if existing_entry else None
         lorebook_id = binding.lorebook_id if binding else ""
-        await enforce_lorebook_size(db, lorebook_id, len(content), exclude_entry_id=exclude_id)
-        scan = await scan_entry(user_id, fields["name"], content, lorebook_id)
+        content, scan, flags = await guard_entry_content(
+            db, user_id, lorebook_id, fields["name"], fields["content"],
+            exclude_entry_id=exclude_id,
+        )
         if not scan.safe:
             logger.warning(
                 "Lexicon entry for '%s' refused by safety scan; nothing written", fields["name"]
             )
             return "refused"
+        await log_sanitize_flags(db, user_id, flags)
 
         fields = {**fields, "content": content}
 

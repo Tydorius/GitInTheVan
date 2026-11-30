@@ -10,8 +10,6 @@ import json
 from pathlib import Path
 
 import pytest
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.services.cantrip_transfer import (
     CantripFileError,
@@ -63,50 +61,6 @@ async def _create(client, **overrides):
 
 def _settings(row: dict) -> dict:
     return {k: row.get(k) for k in SETTINGS}
-
-
-@pytest.fixture
-async def file_backed_sqlite(tmp_path):
-    """Run the whole app on a file-backed SQLite for one test.
-
-    The suite's shared in-memory engine is one connection, so two sessions
-    never contend for a lock there. A real install is a file, where a write
-    left open on one session locks every other writer out.
-    """
-    from app.database import get_db
-    from app.main import app
-    from app.models.base import Base
-    from tests.conftest import _SESSION_MODULES
-
-    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'locked.db').as_posix()}")
-
-    @event.listens_for(engine.sync_engine, "connect")
-    def _file_database_pragmas(dbapi_conn, _record):
-        cursor = dbapi_conn.cursor()
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
-    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    async def file_get_db():
-        async with maker() as session:
-            yield session
-
-    previous = {m: m.async_session for m in _SESSION_MODULES}
-    previous_override = app.dependency_overrides[get_db]
-    try:
-        for module in _SESSION_MODULES:
-            module.async_session = maker
-        app.dependency_overrides[get_db] = file_get_db
-        yield maker
-    finally:
-        for module, original in previous.items():
-            module.async_session = original
-        app.dependency_overrides[get_db] = previous_override
-        await engine.dispose()
 
 
 # ---------------------------------------------------------------------------

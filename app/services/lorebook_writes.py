@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.lorebook_entry import LorebookEntry
 from app.services.admin import get_admin_settings
-from app.services.content_guard import log_scan_findings, sanitize_and_log
+from app.services.content_guard import SanitizeFlags, log_scan_findings, sanitize_text
 from app.services.safety_scanner import ScanResult, scan_lorebook
 
 logger = logging.getLogger(__name__)
@@ -51,11 +51,39 @@ async def enforce_lorebook_size(
         )
 
 
-async def sanitize_entry_content(
-    db: AsyncSession, user_id: str, lorebook_id: str, content: str
-) -> str:
-    """Control-char stripping + zero-width/URL/injection flagging for entry text."""
-    return await sanitize_and_log(db, user_id, content, "lorebook_entry", lorebook_id)
+async def guard_entry_content(
+    db: AsyncSession,
+    user_id: str,
+    lorebook_id: str,
+    name: str,
+    content: str,
+    *,
+    added_chars: int = 0,
+    exclude_entry_id: str | None = None,
+) -> tuple[str, ScanResult, SanitizeFlags]:
+    """Sanitize, size-check and scan one lorebook entry's content.
+
+    Returns ``(sanitized content, the scan, the sanitizer's findings)``.
+
+    The order is forced by the database, not by preference. The scan has to
+    read the sanitized text -- stripping control characters first is what
+    makes ``<scr\\x00ipt>`` visible to it -- so sanitizing comes first. But
+    the sanitizer's audit row is a write on the caller's session, and
+    ``scan_entry`` logs on a session of its own; on a file-backed SQLite the
+    first locks out the second (``content_guard.SanitizeFlags``). So the row
+    is not written here. The caller writes the returned flags once no later
+    guard will log on another session: right after its gate for a single
+    write, at the start of the write phase for a batch.
+
+    Raises 413 from the size check (the flags are then not returned and not
+    written). What a critical finding does is the caller's decision.
+    """
+    cleaned, flags = await sanitize_text(content, "lorebook_entry", lorebook_id)
+    await enforce_lorebook_size(
+        db, lorebook_id, len(cleaned) + max(0, added_chars), exclude_entry_id=exclude_entry_id,
+    )
+    scan = await scan_entry(user_id, name, cleaned, lorebook_id)
+    return cleaned, scan, flags
 
 
 async def scan_entry(

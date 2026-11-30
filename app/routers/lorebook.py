@@ -16,13 +16,15 @@ from app.models.user import User
 from app.routers._helpers import check_tag_unique, get_owned_or_404
 from app.services import snapshots
 from app.services.admin import get_admin_settings
-from app.services.content_guard import gate_scan_findings, log_scan_findings, sanitize_and_log
-from app.services.lorebook import INJECTION_POSITIONS
-from app.services.lorebook_writes import (
-    enforce_lorebook_size,
-    sanitize_entry_content,
-    scan_entry,
+from app.services.content_guard import (
+    SanitizeFlags,
+    gate_scan_findings,
+    log_sanitize_flags,
+    log_scan_findings,
+    sanitize_text,
 )
+from app.services.lorebook import INJECTION_POSITIONS
+from app.services.lorebook_writes import guard_entry_content
 from app.services.safety_scanner import scan_lorebook
 
 logger = logging.getLogger(__name__)
@@ -541,11 +543,12 @@ async def add_entry(
 ):
     await get_owned_or_404(db, Lorebook, lorebook_id, current_user.id, "Lorebook")
 
-    req.content = await sanitize_entry_content(db, current_user.id, lorebook_id, req.content)
-    await enforce_lorebook_size(db, lorebook_id, len(req.content))
-
-    scan = await scan_entry(current_user.id, req.name, req.content, lorebook_id)
+    content, scan, flags = await guard_entry_content(
+        db, current_user.id, lorebook_id, req.name, req.content,
+    )
     gate_scan_findings(scan, req.override_scan, "Lorebook entry")
+    await log_sanitize_flags(db, current_user.id, flags)
+    req.content = content
 
     entry = LorebookEntry(lorebook_id=lorebook_id, **_entry_input_to_dict(req))
     db.add(entry)
@@ -571,11 +574,12 @@ async def update_entry(
     if entry is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Entry not found")
 
-    req.content = await sanitize_entry_content(db, current_user.id, lorebook_id, req.content)
-    await enforce_lorebook_size(db, lorebook_id, len(req.content), exclude_entry_id=entry_id)
-
-    scan = await scan_entry(current_user.id, req.name, req.content, lorebook_id)
+    content, scan, flags = await guard_entry_content(
+        db, current_user.id, lorebook_id, req.name, req.content, exclude_entry_id=entry_id,
+    )
     gate_scan_findings(scan, req.override_scan, "Lorebook entry")
+    await log_sanitize_flags(db, current_user.id, flags)
+    req.content = content
 
     await snapshots.capture(db, current_user.id, "lorebook", lorebook_id)
 
@@ -705,10 +709,15 @@ async def import_lorebook(
 
     normalized = [_normalize_entry(e) for e in raw_entries if isinstance(e, dict)]
 
+    # Sanitize first -- the scan must read the stripped text -- but hold the
+    # sanitizer's audit rows until the scanner has logged on its own session
+    # (content_guard.SanitizeFlags).
+    flags = SanitizeFlags()
     for entry_dict in normalized:
-        entry_dict["content"] = await sanitize_and_log(
-            db, current_user.id, entry_dict["content"], "lorebook_import"
+        entry_dict["content"], entry_flags = await sanitize_text(
+            entry_dict["content"], "lorebook_import",
         )
+        flags.extend(entry_flags)
 
     admin_settings = await get_admin_settings()
     total_chars = sum(len(e["content"]) for e in normalized)
@@ -722,6 +731,7 @@ async def import_lorebook(
     scan = scan_lorebook([{"name": e["name"], "content": e["content"]} for e in normalized])
     await log_scan_findings(current_user.id, scan, "lorebook_import")
     gate_scan_findings(scan, req.override_scan, "Imported lorebook")
+    await log_sanitize_flags(db, current_user.id, flags)
 
     lorebook = Lorebook(
         user_id=current_user.id,

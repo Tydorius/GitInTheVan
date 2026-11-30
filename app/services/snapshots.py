@@ -10,13 +10,14 @@ Two deliberate choices worth knowing before changing anything here.
 
 **The serializer is column-introspective, not a field list.** Every existing
 "resource to dict" function in this codebase -- ``_content_of_row`` and
-``serialize_map_to_export`` in ``map_transfer.py``, ``_serialize_resource`` in
-``routers/packs.py`` -- is *export*-shaped and lossy: they drop ``tag``,
-``is_active``, ``is_public``, ``budget_weight`` and the ``run_*`` routing flags,
-because a published resource does not carry a local install's wiring. A snapshot
-that dropped those would restore an object that looks right and behaves
-differently. Reading ``__table__.columns`` instead means a column added in a
-later phase is captured without anyone remembering to add it here -- the 0.18.0
+``serialize_map_to_export`` in ``map_transfer.py``, ``serialize_cantrip`` in
+``cantrip_transfer.py`` -- is *export*-shaped and lossy: they drop ``tag``,
+``is_active``, ``is_public`` and ``budget_weight``, because a published
+resource does not carry a local install's wiring, and which other settings
+travel is each format's own decision. A snapshot that dropped those would
+restore an object that looks right and behaves differently. Reading
+``__table__.columns`` instead means a column added in a later phase is
+captured without anyone remembering to add it here -- the 0.18.0
 ``skills.budget_weight`` class of bug, in a new place.
 
 **The dedup hash is over the snapshot JSON, not**
@@ -52,7 +53,13 @@ from app.models.resource_snapshot import ResourceSnapshot
 from app.models.scenario_rule import ScenarioRule
 from app.models.skill import Skill
 from app.models.verification import VerificationRule
-from app.services.content_guard import check_size, log_scan_findings, sanitize_and_log
+from app.services.content_guard import (
+    SanitizeFlags,
+    check_size,
+    log_sanitize_flags,
+    log_scan_findings,
+    sanitize_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -478,6 +485,9 @@ async def guard_content(
     )
 
     guarded = dict(content)
+    # The sanitizer's audit rows wait until the scanner has logged on its own
+    # session (content_guard.SanitizeFlags).
+    flags = SanitizeFlags()
 
     if max_bytes:
         for name in spec.size_fields:
@@ -509,7 +519,8 @@ async def guard_content(
     for name in spec.sanitize_fields:
         value = guarded.get(name)
         if isinstance(value, str) and value:
-            guarded[name] = await sanitize_and_log(db, user_id, value, spec.resource_type, "")
+            guarded[name], field_flags = await sanitize_text(value, spec.resource_type, "")
+            flags.extend(field_flags)
 
     if spec.child_attr:
         children = guarded.get(spec.child_attr) or []
@@ -537,9 +548,10 @@ async def guard_content(
             for name in spec.child_sanitize_fields:
                 value = child.get(name)
                 if isinstance(value, str) and value:
-                    child[name] = await sanitize_and_log(
-                        db, user_id, value, f"{spec.resource_type}_entry", ""
+                    child[name], child_flags = await sanitize_text(
+                        value, f"{spec.resource_type}_entry", "",
                     )
+                    flags.extend(child_flags)
             rebuilt.append(child)
         guarded[spec.child_attr] = rebuilt
 
@@ -560,6 +572,7 @@ async def guard_content(
         await log_scan_findings(user_id, scan, spec.resource_type, "")
         gate_scan_findings(scan, override, spec.label)
 
+    await log_sanitize_flags(db, user_id, flags)
     return guarded
 
 
