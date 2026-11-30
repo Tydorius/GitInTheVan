@@ -45,6 +45,7 @@ arguments.
 |---|---|
 | `up` | clone at `-branch`, run the real deploy script, start the mock upstream, create the admin user, seed an endpoint, wait for health |
 | `test` | run `scripts/flow_test.py` against the instance, then cross-network checks from this machine |
+| `upgrade` | archive `-upgrade-to` into `data/gitinthevan.zip` and run the install's own update script with `--auto <port>`, then wait for health. Native targets only; the script that runs is the one on disk in the install, i.e. `-branch`'s |
 | `hold` | print the URL and credentials, then wait for Enter |
 | `logs` | pull logs into `testing/artifacts/<run-id>/`, redact credentials, scan for problems |
 | `down` | stop the instance and delete the run directory |
@@ -59,9 +60,31 @@ they pick the most recent run for the target unless you pass `-run <run-id>`.
 | `-env` | config file (default `testing/harness.env`) |
 | `-target` | `macos`, `linux`, `docker`, or `windows` |
 | `-branch` | branch to clone; defaults to `BRANCH` in the config |
+| `-upgrade-to` | branch, tag, or commit to archive for `upgrade`; defaults to `BRANCH` |
 | `-run` | operate on a specific run id rather than the latest |
 | `-replicate` | copy endpoints from the local database instead of using the mock upstream |
 | `-jump` | ProxyJump host for this run, overriding the config; `-jump none` connects directly |
+
+### The upgrade step checks the updater's backup
+
+The update scripts back the database up before touching it, and `upgrade`
+holds that backup to account. Just before the updater runs it records every
+table's row count (read-only, through `remote/db_counts.py` on the install's
+own Python); afterwards it reads the newest `data/gitinthevan_backup_*.db` the
+updater wrote. A difference fails the run.
+
+Two things it says out loud rather than deciding for you:
+
+- **An empty check.** The database keeps its newest rows in the write-ahead
+  log until a checkpoint, and a copy of the main file alone misses them —
+  which is what every updater did before 0.53.1 (0.53.0's live test: 76
+  migrations in the copy against 79 in the database). When the log held
+  nothing un-checkpointed, a complete backup and a main-file copy read the
+  same, so a match is reported as proving nothing ("vacuous").
+- **An updater that predates the fix.** Provisioning at an old tag to test
+  upgrading *from* it is the normal use. Its incomplete backup is a known
+  defect, not a regression in what such a run tests, so it is a warning and
+  a note in the run record, not a failure.
 
 ### Jump hosts
 

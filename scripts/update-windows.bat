@@ -167,28 +167,47 @@ REM Backup database
 REM ============================================================
 echo [2/6] Backing up database...
 echo [2/6] Backing up database... >> "%LOG_FILE%"
-if exist "%GITV_ROOT%\data\gitinthevan.db" (
-    REM Seconds included: two hops of a chain can land in the same minute, and
-    REM /Y because an unattended `copy` onto an existing target prompts, which
-    REM hangs forever with stdin detached.
-    set "BACKUP_NAME=data\gitinthevan_backup_%date:~-4,4%%date:~-10,2%%date:~-7,2%_%time:~0,2%%time:~3,2%%time:~6,2%.db"
-    set "BACKUP_NAME=!BACKUP_NAME: =0!"
-    copy /Y "%GITV_ROOT%\data\gitinthevan.db" "%GITV_ROOT%\!BACKUP_NAME!" >nul
-    echo Database backed up to !BACKUP_NAME! >> "%LOG_FILE%"
-    echo Database backed up to !BACKUP_NAME!
-    REM Prune to the newest 10, by NAME order (filenames embed the timestamp).
-    REM Not mtime order: copy preserves the source DB's LastWriteTime and WAL
-    REM mode leaves the main DB's mtime stale, so every backup can share one
-    REM mtime and an mtime sort deletes the just-created backup (2026-11-20).
-    REM Top level of data\ only: data\backups\ uses the same filename prefix
-    REM for scheduled backups, managed elsewhere.
-    for /f "skip=10 delims=" %%f in ('dir /b /o-n "%GITV_ROOT%\data\gitinthevan_backup_*.db" 2^>nul') do (
-        del "%GITV_ROOT%\data\%%f" >nul 2>&1
-    )
-) else (
-    echo No database found at data\gitinthevan.db >> "%LOG_FILE%"
-    echo No database found, skipping backup.
+if not exist "%GITV_ROOT%\data\gitinthevan.db" goto :no_database
+REM Seconds included: two hops of a chain can land in the same minute, and
+REM /Y on the copies below because an unattended `copy` onto an existing
+REM target prompts, which hangs forever with stdin detached.
+set "BACKUP_NAME=data\gitinthevan_backup_%date:~-4,4%%date:~-10,2%%date:~-7,2%_%time:~0,2%%time:~3,2%%time:~6,2%.db"
+set "BACKUP_NAME=!BACKUP_NAME: =0!"
+REM SQLite's own backup API, not a file copy. The database runs in WAL mode,
+REM and after the force-kill above the -wal file still holds every page
+REM committed since the last checkpoint: a copy of the main file alone is a
+REM valid database missing recent data (2026-11-30, live: 76 migrations in the
+REM copy against 79 in the database). The API reads through the WAL and
+REM writes one complete file, like the in-app scheduled backups do.
+REM Branching by label rather than nesting `if errorlevel`: see step 1.
+"%GITV_ROOT%\.venv\Scripts\python" -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()" "%GITV_ROOT%\data\gitinthevan.db" "%GITV_ROOT%\!BACKUP_NAME!" >> "%LOG_FILE%" 2>&1
+if not errorlevel 1 goto :backup_done
+REM No usable Python: copy the main file WITH its WAL and shared-memory files,
+REM so nothing recent is lost. Restore the three together.
+copy /Y "%GITV_ROOT%\data\gitinthevan.db" "%GITV_ROOT%\!BACKUP_NAME!" >nul
+if exist "%GITV_ROOT%\data\gitinthevan.db-wal" copy /Y "%GITV_ROOT%\data\gitinthevan.db-wal" "%GITV_ROOT%\!BACKUP_NAME!-wal" >nul
+if exist "%GITV_ROOT%\data\gitinthevan.db-shm" copy /Y "%GITV_ROOT%\data\gitinthevan.db-shm" "%GITV_ROOT%\!BACKUP_NAME!-shm" >nul
+echo Backup API unavailable; copied the database with its write-ahead log instead. >> "%LOG_FILE%"
+:backup_done
+echo Database backed up to !BACKUP_NAME! >> "%LOG_FILE%"
+echo Database backed up to !BACKUP_NAME!
+REM Prune to the newest 10, by NAME order (filenames embed the timestamp).
+REM Not mtime order: copy preserves the source DB's LastWriteTime and WAL
+REM mode leaves the main DB's mtime stale, so every backup can share one
+REM mtime and an mtime sort deletes the just-created backup (2026-11-20).
+REM Top level of data\ only: data\backups\ uses the same filename prefix
+REM for scheduled backups, managed elsewhere.
+for /f "skip=10 delims=" %%f in ('dir /b /o-n "%GITV_ROOT%\data\gitinthevan_backup_*.db" 2^>nul') do (
+    del "%GITV_ROOT%\data\%%f" >nul 2>&1
+    del "%GITV_ROOT%\data\%%f-wal" >nul 2>&1
+    del "%GITV_ROOT%\data\%%f-shm" >nul 2>&1
 )
+goto :backup_finished
+
+:no_database
+echo No database found at data\gitinthevan.db >> "%LOG_FILE%"
+echo No database found, skipping backup.
+:backup_finished
 echo.
 
 REM ============================================================

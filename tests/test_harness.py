@@ -1,7 +1,8 @@
 """Tests for the cross-platform test harness (testing/harness.py).
 
 No network and no SSH: these cover config parsing, the teardown guard, log
-redaction/scanning, and the line-ending integrity of the shipped scripts.
+redaction/scanning, the line-ending integrity of the shipped scripts, and the
+upgrade step's backup gate.
 
 The teardown guard matters most. `down` deletes directories on machines that
 hold real work, so every rejection path is asserted here rather than trusted.
@@ -10,6 +11,10 @@ hold real work, so every rejection path is asserted here rather than trusted.
 from __future__ import annotations
 
 import importlib.util
+import json
+import shutil
+import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -455,6 +460,48 @@ class TestPortResolution:
 
 
 class TestUpgradeSubcommand:
+    # What the database-counts helper reports for a healthy upgrade: the WAL
+    # held rows, and the updater's backup has them.
+    COUNTS_LIVE = (
+        '{"wal_bytes": 8192, "counts": {"users": 1, "endpoints": 1}, "main_only_counts": {}}\n'
+    )
+    COUNTS_BACKUP = (
+        '{"backup": "data/gitinthevan_backup_20260101_000000.db", '
+        '"counts": {"users": 1, "endpoints": 1}, "updater_uses_backup_api": true}\n'
+    )
+
+    @staticmethod
+    def _transport(commands: list[str], pushed: list[str], live: str | None = None, backup: str | None = None):
+        live = live or TestUpgradeSubcommand.COUNTS_LIVE
+        backup = backup or TestUpgradeSubcommand.COUNTS_BACKUP
+
+        def answer(cmd: str) -> str:
+            if "git archive" in cmd:
+                return "UPGRADE_SHA=deadbeef1234\n"
+            if "db_counts.py" in cmd:
+                return live if cmd.rstrip().endswith(" live") else backup
+            return ""
+
+        class FakeTransport:
+            def run(self, cmd, check=False, timeout=60):
+                commands.append(cmd)
+                return type("P", (), {"returncode": 0, "stdout": answer(cmd), "stderr": ""})()
+
+            def push(self, local, remote):
+                pushed.append(remote)
+
+        return FakeTransport()
+
+    @staticmethod
+    def _windows_state(tmp_path):
+        win = harness.TargetSpec(name="windows", dest="localhost", folder=str(tmp_path), kind="windows")
+        state = harness.RunState(
+            run_id="r-win-upg", target="windows", kind="windows", dest="localhost",
+            run_dir=str(tmp_path / "_gitv-testruns" / "r-win-upg"),
+            branch="v0.45.2", port=8142, mock_port=8199,
+        )
+        return win, state
+
     def test_resolves_updater_script_per_target(self):
         win = harness.TargetSpec(name="windows", dest="localhost", folder="E:\\t", kind="windows")
         mac = harness.TargetSpec(name="macos", dest="m", folder="~/t", kind="posix")
@@ -473,27 +520,254 @@ class TestUpgradeSubcommand:
             harness.cmd_upgrade({}, docker, None, state, type("A", (), {"upgrade_to": "main"})())
 
     def test_windows_upgrade_passes_isolated_port_explicitly(self, monkeypatch, tmp_path):
-        win = harness.TargetSpec(name="windows", dest="localhost", folder=str(tmp_path), kind="windows")
-        state = harness.RunState(
-            run_id="r-win-upg", target="windows", kind="windows", dest="localhost",
-            run_dir=str(tmp_path / "_gitv-testruns" / "r-win-upg"),
-            branch="v0.45.2", port=8142, mock_port=8199,
-        )
+        win, state = self._windows_state(tmp_path)
         monkeypatch.setattr(harness, "RUNS_DIR", tmp_path / "runs")
         monkeypatch.setattr(harness, "wait_healthy", lambda base, timeout=300: True)
 
         commands: list[str] = []
-
-        class FakeTransport:
-            def run(self, cmd, check=False, timeout=60):
-                commands.append(cmd)
-                out = "UPGRADE_SHA=deadbeef1234\n" if "git archive" in cmd else ""
-                return type("P", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+        pushed: list[str] = []
+        transport = self._transport(commands, pushed)
 
         args = type("A", (), {"upgrade_to": "v0.46.1"})()
-        harness.cmd_upgrade({"BRANCH": "main"}, win, FakeTransport(), state, args)
+        harness.cmd_upgrade({"BRANCH": "main"}, win, transport, state, args)
 
         assert any("git archive" in c and "data\\gitinthevan.zip" in c for c in commands)
         assert any("update-windows.bat\" --auto 8142" in c for c in commands)
         assert state.commit == "deadbeef1234"
         assert "upgraded to v0.46.1" in state.notes
+        # The backup gate ran: its helper reached the run directory, was asked
+        # for the database before the updater and for the backup after it.
+        assert any(p.replace("\\", "/").endswith("/db_counts.py") for p in pushed)
+        counts_commands = [c for c in commands if "db_counts.py" in c]
+        assert [c.rstrip()[-1] for c in counts_commands] == ["e", "p"]
+        updater_at = next(i for i, c in enumerate(commands) if "update-windows.bat" in c)
+        assert counts_commands[0] in commands[:updater_at] and counts_commands[1] in commands[updater_at:]
+        assert "updater backup complete" in state.notes
+
+    def test_an_incomplete_backup_from_a_fixed_updater_fails_the_upgrade(self, monkeypatch, tmp_path):
+        win, state = self._windows_state(tmp_path)
+        monkeypatch.setattr(harness, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(harness, "wait_healthy", lambda base, timeout=300: True)
+        short = (
+            '{"backup": "data/gitinthevan_backup_20260101_000000.db", '
+            '"counts": {"users": 1}, "updater_uses_backup_api": true}\n'
+        )
+        commands: list[str] = []
+        transport = self._transport(commands, [], backup=short)
+
+        args = type("A", (), {"upgrade_to": "main"})()
+        with pytest.raises(harness.HarnessError, match="NOT a complete copy.*endpoints: 1 -> 0"):
+            harness.cmd_upgrade({"BRANCH": "main"}, win, transport, state, args)
+        assert "upgraded to main" not in state.notes, "a failed gate must not record a completed upgrade"
+
+    def test_an_incomplete_backup_from_an_updater_that_predates_the_fix_is_only_a_warning(
+        self, monkeypatch, tmp_path
+    ):
+        win, state = self._windows_state(tmp_path)
+        monkeypatch.setattr(harness, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(harness, "wait_healthy", lambda base, timeout=300: True)
+        short = (
+            '{"backup": "data/gitinthevan_backup_20260101_000000.db", '
+            '"counts": {"users": 1}, "updater_uses_backup_api": false}\n'
+        )
+        commands: list[str] = []
+        transport = self._transport(commands, [], backup=short)
+
+        args = type("A", (), {"upgrade_to": "main"})()
+        harness.cmd_upgrade({"BRANCH": "main"}, win, transport, state, args)
+        assert any("updater backup incomplete" in n and "endpoints: 1 -> 0" in n for n in state.notes)
+        assert "upgraded to main" in state.notes
+
+    def test_counts_the_harness_could_not_read_fail_the_upgrade(self, monkeypatch, tmp_path):
+        win, state = self._windows_state(tmp_path)
+        monkeypatch.setattr(harness, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(harness, "wait_healthy", lambda base, timeout=300: True)
+
+        class DeafTransport:
+            def run(self, cmd, check=False, timeout=60):
+                return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+            def push(self, local, remote):
+                pass
+
+        args = type("A", (), {"upgrade_to": "main"})()
+        with pytest.raises(harness.HarnessError, match="could not read the live database counts"):
+            harness.cmd_upgrade({"BRANCH": "main"}, win, DeafTransport(), state, args)
+
+
+class TestUpdaterBackupGate:
+    """The pure half of the upgrade step's backup check."""
+
+    @staticmethod
+    def _state():
+        return harness.RunState(
+            run_id="r-gate", target="linux", kind="posix", dest="l",
+            run_dir="/tmp/_gitv-testruns/r-gate", branch="v0.52.0", port=8100, mock_port=8199,
+        )
+
+    @staticmethod
+    def _reference(wal_held: bool = True) -> dict:
+        whole = {"users": 1, "endpoints": 3}
+        return {
+            "wal_bytes": 4096, "counts": whole,
+            "main_only_counts": {"users": 1, "endpoints": 1} if wal_held else dict(whole),
+        }
+
+    @staticmethod
+    def _backup(endpoints: int, fixed_updater: bool = True) -> dict:
+        return {"backup": "x.db", "counts": {"users": 1, "endpoints": endpoints},
+                "updater_uses_backup_api": fixed_updater}
+
+    def test_tables_are_compared_by_count_in_both_directions(self):
+        assert harness.count_differences(
+            {"a": 1, "b": 2, "gone": 5}, {"a": 1, "b": 1, "new": 7},
+        ) == ["b: 2 -> 1", "gone: 5 -> 0", "new: 0 -> 7"]
+        assert harness.count_differences({"a": 1}, {"a": 1}) == []
+
+    def test_a_complete_backup_passes_and_is_recorded_as_a_real_check(self):
+        state = self._state()
+        assert harness.check_updater_backup(state, self._reference(), self._backup(3)) is True
+        assert state.notes == ["updater backup complete"]
+
+    def test_a_backup_missing_the_wal_rows_fails_the_gate(self):
+        state = self._state()
+        with pytest.raises(harness.HarnessError, match=r"NOT a complete copy.*endpoints: 3 -> 1"):
+            harness.check_updater_backup(state, self._reference(), self._backup(1))
+
+    def test_an_updater_that_predates_the_fix_warns_instead_of_failing(self):
+        """Provisioning at an old tag to test upgrading FROM it is the normal
+        use; its updater's incomplete backup is the known defect, not a
+        regression in what such a run tests."""
+        state = self._state()
+        result = harness.check_updater_backup(state, self._reference(), self._backup(1, fixed_updater=False))
+        assert result is True
+        assert any("incomplete" in n and "endpoints: 3 -> 1" in n for n in state.notes)
+
+    def test_a_match_proves_nothing_when_the_wal_held_nothing_and_says_so(self):
+        state = self._state()
+        result = harness.check_updater_backup(state, self._reference(wal_held=False), self._backup(3))
+        assert result is False
+        assert state.notes == ["updater backup matches (vacuous: nothing in the WAL)"]
+
+    @pytest.mark.parametrize("proc", [
+        {"returncode": 1, "stdout": "", "stderr": "boom"},
+        {"returncode": 0, "stdout": "", "stderr": ""},
+        {"returncode": 0, "stdout": '{"error": "no database at data/gitinthevan.db"}', "stderr": ""},
+    ])
+    def test_counts_that_cannot_be_read_are_an_error_not_a_pass(self, proc):
+        target = harness.TargetSpec(name="linux", dest="l", folder="~/t", kind="posix")
+
+        class DeadTransport:
+            def run(self, cmd, check=False, timeout=60):
+                return type("P", (), proc)()
+
+        with pytest.raises(harness.HarnessError, match="database counts"):
+            harness.read_db_counts(DeadTransport(), target, self._state(), "/x/GitInTheVan", "live")
+
+    def test_the_helper_runs_on_each_target_with_the_installs_own_python_and_quoted_paths(self):
+        posix = harness.TargetSpec(name="linux", dest="l", folder="~/t", kind="posix")
+        assert harness.db_counts_command(posix, "/r/run dir", "/r/run dir/GitInTheVan", "live") == (
+            "'/r/run dir/GitInTheVan/.venv/bin/python' '/r/run dir/db_counts.py' "
+            "'/r/run dir/GitInTheVan' live"
+        )
+        windows = harness.TargetSpec(name="windows", dest="localhost", folder="E:\\t", kind="windows")
+        assert harness.db_counts_command(windows, "E:/r/x", "E:/r/x/GitInTheVan", "backup") == (
+            "& 'E:\\r\\x\\GitInTheVan\\.venv\\Scripts\\python.exe' 'E:\\r\\x\\db_counts.py' "
+            "'E:\\r\\x\\GitInTheVan' backup"
+        )
+
+
+class TestDbCountsHelper:
+    """The instrument the gate relies on, run for real against a database
+    whose newest rows exist only in the write-ahead log."""
+
+    OLD, NEW = 12, 28
+
+    @staticmethod
+    def _install(tmp_path: Path):
+        """A WAL database with un-checkpointed rows, and a connection held
+        open as a running server would hold it (closing the last connection
+        checkpoints the WAL away)."""
+        data = tmp_path / "data"
+        data.mkdir()
+        db = data / "gitinthevan.db"
+        server = sqlite3.connect(db)
+        server.execute("PRAGMA journal_mode=WAL")
+        server.execute("CREATE TABLE probe (n INTEGER)")
+        server.executemany("INSERT INTO probe VALUES (?)", [(i,) for i in range(TestDbCountsHelper.OLD)])
+        server.commit()
+        server.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        server.execute("PRAGMA wal_autocheckpoint=0")
+        server.executemany(
+            "INSERT INTO probe VALUES (?)",
+            [(i,) for i in range(TestDbCountsHelper.OLD, TestDbCountsHelper.OLD + TestDbCountsHelper.NEW)],
+        )
+        server.commit()
+        return db, server
+
+    @staticmethod
+    def _run(root: Path, mode: str):
+        helper = ROOT / "testing" / "remote" / "db_counts.py"
+        proc = subprocess.run(
+            [sys.executable, str(helper), str(root), mode], capture_output=True, text=True, timeout=120,
+        )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
+        return proc, (json.loads(lines[-1]) if lines else None)
+
+    def test_live_mode_reports_the_whole_database_and_what_a_main_file_copy_would_hold(self, tmp_path):
+        db, server = self._install(tmp_path)
+        try:
+            proc, report = self._run(tmp_path, "live")
+            # Read the directory while the server connection is still open:
+            # closing the last connection checkpoints the WAL away, which
+            # would hide whether the helper left its scratch copy behind.
+            left_behind = sorted(p.name for p in (tmp_path / "data").iterdir())
+        finally:
+            server.close()
+
+        assert proc.returncode == 0, proc.stderr
+        assert report["counts"] == {"probe": self.OLD + self.NEW}
+        assert report["main_only_counts"] == {"probe": self.OLD}
+        assert report["wal_bytes"] > 0
+        # Its scratch copy is gone; only the database and its own files remain.
+        assert left_behind == sorted(p.name for p in [db, Path(str(db) + "-wal"), Path(str(db) + "-shm")])
+
+    def test_backup_mode_reads_the_newest_backup_and_judges_the_updater(self, tmp_path):
+        db, server = self._install(tmp_path)
+        try:
+            data = tmp_path / "data"
+            complete = data / "gitinthevan_backup_20260101_000000.db"
+            con = sqlite3.connect(db)
+            dst = sqlite3.connect(str(complete))
+            con.backup(dst)
+            dst.close()
+            con.close()
+            main_only = data / "gitinthevan_backup_20260102_000000.db"   # the newer, old-style one
+            shutil.copyfile(db, main_only)
+            scripts = tmp_path / "scripts"
+            scripts.mkdir()
+            updater = scripts / "update-linux.sh"
+
+            updater.write_text("cp data/gitinthevan.db backup.db\n")
+            _, old_style = self._run(tmp_path, "backup")
+            updater.write_text('python -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); '
+                               'd=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()"\n')
+            _, fixed = self._run(tmp_path, "backup")
+        finally:
+            server.close()
+
+        # Newest by name, which is the main-file-only copy: it reads as a
+        # valid database missing the WAL's rows.
+        assert old_style["backup"].endswith("gitinthevan_backup_20260102_000000.db")
+        assert old_style["counts"] == {"probe": self.OLD}
+        assert old_style["updater_uses_backup_api"] is False
+        assert fixed["updater_uses_backup_api"] is True
+
+    def test_nothing_to_report_is_an_error_not_an_empty_answer(self, tmp_path):
+        proc, report = self._run(tmp_path, "live")
+        assert proc.returncode == 1
+        assert "error" in report
+
+        proc, report = self._run(tmp_path, "backup")
+        assert proc.returncode == 1
+        assert "error" in report

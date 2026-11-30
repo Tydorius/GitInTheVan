@@ -1009,6 +1009,96 @@ def _resolve_updater_script(target: TargetSpec) -> str:
     return "scripts/update-linux.sh"
 
 
+# ------------------------------------------------------- updater backup gate ---
+
+DB_COUNTS_HELPER = REMOTE_DIR / "db_counts.py"
+
+
+def _to_windows(path: str) -> str:
+    return path.replace("/", "\\")
+
+
+def venv_python(target: TargetSpec, src: str) -> str:
+    """The install's own interpreter inside the provisioned tree."""
+    if target.kind == "windows":
+        return _to_windows(src) + "\\.venv\\Scripts\\python.exe"
+    return f"{src}/.venv/bin/python"
+
+
+def db_counts_command(target: TargetSpec, run_dir: str, src: str, mode: str) -> str:
+    """The command that prints a target's database counts as one JSON line."""
+    helper = f"{run_dir}/db_counts.py"
+    if target.kind == "windows":
+        return f"& '{venv_python(target, src)}' '{_to_windows(helper)}' '{_to_windows(src)}' {mode}"
+    return " ".join(shlex.quote(part) for part in (venv_python(target, src), helper, src, mode))
+
+
+def read_db_counts(tr: Transport, target: TargetSpec, state: RunState, src: str, mode: str) -> dict:
+    """Run the helper on the target and return its report.
+
+    Strict on purpose: a gate that passes when it cannot get an answer is not
+    a gate. A transport that cannot run the helper fails the run.
+    """
+    command = db_counts_command(target, state.run_dir, src, mode)
+    proc = tr.run(command, check=False, timeout=120)
+    line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("{")), "")
+    if proc.returncode != 0 or not line:
+        raise HarnessError(
+            f"could not read the {mode} database counts on {target.name} (exit {proc.returncode}):\n"
+            f"  {command}\n{(proc.stderr or proc.stdout or '').strip()[-1500:]}"
+        )
+    report = json.loads(line)
+    if "error" in report:
+        raise HarnessError(f"database counts on {target.name} ({mode}): {report['error']}")
+    return report
+
+
+def count_differences(reference: dict, actual: dict) -> list[str]:
+    """Tables whose row counts differ, as ``table: reference -> actual``."""
+    return [
+        f"{t}: {reference.get(t, 0)} -> {actual.get(t, 0)}"
+        for t in sorted(set(reference) | set(actual))
+        if reference.get(t, 0) != actual.get(t, 0)
+    ]
+
+
+def check_updater_backup(state: RunState, reference: dict, backup: dict) -> bool:
+    """Fail unless the updater's backup holds every row the database held
+    just before the upgrade.
+
+    Returns whether the check could tell anything. When the write-ahead log
+    held nothing un-checkpointed, a main-file-only copy is complete too, and
+    the pass is reported as the non-proof it is. An updater that predates
+    0.53.1 is not failed -- its incomplete backup is a known defect, not a
+    regression in whatever this run is testing -- but it is said aloud and
+    recorded in the run's notes.
+    """
+    missing = count_differences(reference["counts"], backup["counts"])
+    wal_held = count_differences(reference["counts"], reference.get("main_only_counts") or {})
+
+    if not missing:
+        if wal_held:
+            say("updater backup: complete -- the write-ahead log held un-checkpointed rows, "
+                "and the backup has them")
+            state.notes.append("updater backup complete")
+        else:
+            say("updater backup: matches the database, but the write-ahead log held nothing "
+                "un-checkpointed, so this run could not tell a complete backup from a "
+                "main-file copy")
+            state.notes.append("updater backup matches (vacuous: nothing in the WAL)")
+        return bool(wal_held)
+
+    detail = "; ".join(missing)
+    if backup.get("updater_uses_backup_api"):
+        raise HarnessError(
+            "the updater's backup is NOT a complete copy of the database. Missing: " + detail
+        )
+    say(f"WARNING: the updater at {state.branch} copies only the main file, so its backup "
+        f"is missing recent data (fixed in 0.53.1): {detail}")
+    state.notes.append(f"updater backup incomplete (updater predates 0.53.1): {detail}")
+    return bool(wal_held)
+
+
 def cmd_upgrade(cfg: dict, target: TargetSpec, tr: Transport, state: RunState, args) -> None:
     """Test an in-place upgrade of a running throwaway install using the real updater.
 
@@ -1016,6 +1106,11 @@ def cmd_upgrade(cfg: dict, target: TargetSpec, tr: Transport, state: RunState, a
     using the same single-root-folder layout as a GitHub zipball, then invokes the
     target's update script with `--auto <state.port>` (always passing the isolated
     run port explicitly so port 8000 is never touched).
+
+    Also gates on the backup the updater takes first: its row counts must match
+    the database's from just before the upgrade (see check_updater_backup).
+    Until 0.53.1 that backup was a copy of the main file alone and missed
+    everything in the write-ahead log.
     """
     if target.kind == "docker":
         raise HarnessError(
@@ -1028,6 +1123,12 @@ def cmd_upgrade(cfg: dict, target: TargetSpec, tr: Transport, state: RunState, a
 
     src = f"{state.run_dir}/GitInTheVan"
     updater = _resolve_updater_script(target)
+
+    # What the database holds now, before the updater touches it. The updater
+    # backs it up before anything else; that backup is checked against this
+    # once the upgrade is done.
+    tr.push(DB_COUNTS_HELPER, f"{state.run_dir}/db_counts.py")
+    reference = read_db_counts(tr, target, state, src, "live")
 
     say(f"archiving {target_ref} into data/gitinthevan.zip")
     if target.kind == "windows":
@@ -1112,6 +1213,8 @@ def cmd_upgrade(cfg: dict, target: TargetSpec, tr: Transport, state: RunState, a
             check=False,
             timeout=60,
         )
+
+    check_updater_backup(state, reference, read_db_counts(tr, target, state, src, "backup"))
 
     if new_sha:
         state.commit = new_sha
