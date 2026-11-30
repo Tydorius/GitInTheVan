@@ -41,7 +41,9 @@ class DebugRunTotals(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     reasoning_tokens: int = 0
-    cached_tokens: int = 0
+    # None when no upstream call reported a cached count (and for a total stored
+    # before the field existed). 0 is a count the provider actually gave.
+    cached_tokens: int | None = None
     total_tokens: int = 0
     injected_tokens: int = 0
     tokens_source: str = ""

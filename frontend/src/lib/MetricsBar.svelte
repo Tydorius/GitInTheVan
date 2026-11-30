@@ -63,10 +63,28 @@
     !baseline || !baseline.tokens_source || !source || baseline.tokens_source === source
   $: visible = TILES.filter((tile) => {
     const v = t[tile.key]
+    if (tile.key === 'cached_tokens') {
+      // A count no provider gave is worth a line; a real zero is not.
+      return typeof v === 'number' ? v > 0 : (t.llm_call_count ?? 0) > 0
+    }
     if (typeof v !== 'number') return false
-    if (tile.key === 'cached_tokens' && v <= 0) return false
     return !(compact && ['prompt_tokens', 'completion_tokens', 'llm_call_count'].includes(tile.key))
   })
+
+  const NOT_REPORTED = 'Not reported'
+  const NOT_REPORTED_HINT =
+    'No upstream call reported a cached-token count. This is not a zero: the provider gave no count.'
+
+  type TileValue = Partial<DebugRunTotals>[keyof DebugRunTotals] | undefined
+
+  function isUnreported(tile: Tile, v: TileValue): boolean {
+    return tile.key === 'cached_tokens' && v == null
+  }
+
+  function valueText(tile: Tile, v: TileValue): string {
+    if (isUnreported(tile, v)) return NOT_REPORTED
+    return tile.formatValue ? tile.formatValue(v as number, t) : tile.format(v as number)
+  }
 
   function delta(tile: Tile): { text: string; good: boolean | null } | null {
     if (!baseline) return null
@@ -91,9 +109,10 @@
   <div class="metrics">
     {#each visible as tile (tile.key)}
       {@const d = delta(tile)}
-      <div class="tile" title={tile.hint}>
+      {@const unreported = isUnreported(tile, t[tile.key])}
+      <div class="tile" title={unreported ? NOT_REPORTED_HINT : tile.hint}>
         <div class="label">{tile.label}</div>
-        <div class="value">{tile.formatValue ? tile.formatValue(t[tile.key] as number, t) : tile.format(t[tile.key] as number)}</div>
+        <div class="value" class:unreported>{valueText(tile, t[tile.key])}</div>
         {#if d}
           <div class="delta" class:good={d.good === true} class:bad={d.good === false}>
             {d.text}
@@ -151,6 +170,11 @@
     font-size: 17px;
     font-family: var(--mono);
     margin-top: 2px;
+  }
+  .value.unreported {
+    font-size: 12px;
+    color: var(--text-dim);
+    padding-top: 4px;
   }
   .delta {
     font-size: 11px;

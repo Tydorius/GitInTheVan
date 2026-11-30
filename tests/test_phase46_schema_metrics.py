@@ -137,9 +137,11 @@ class TestCachedTokensExtraction:
         assert totals["cached_tokens"] == 750
         parsed = DebugRunTotals(**totals)
         assert parsed.cached_tokens == 750
-        # Backward compatibility: older trace totals without cached_tokens
+        # Older trace totals have no cached_tokens at all. They read blank, not
+        # 0: no count was ever reported for them (0.53.0, see
+        # test_cached_count_reported.py).
         legacy = DebugRunTotals(prompt_tokens=100, completion_tokens=20)
-        assert legacy.cached_tokens == 0
+        assert legacy.cached_tokens is None
 
 
 class TestCachedTokensPersistenceAndApi:

@@ -355,7 +355,10 @@ def summarize_run(
     prompt = sum(int(c.get("prompt_tokens") or 0) for c in calls)
     completion = sum(int(c.get("completion_tokens") or 0) for c in calls)
     reasoning = sum(int(c.get("reasoning_tokens") or 0) for c in calls)
-    cached = sum(int(c.get("cached_tokens") or 0) for c in calls)
+    # Blank, not 0, when no call reported a cached count: a provider that gives
+    # no count and a provider that reports no cache hit must not read alike.
+    reported = [int(c["cached_tokens"]) for c in calls if isinstance(c.get("cached_tokens"), int)]
+    cached = sum(reported) if reported else None
     llm_latency = sum(float(c.get("latency_ms") or 0.0) for c in calls)
 
     sources = {c.get("tokens_source") for c in calls if c.get("tokens_source")}

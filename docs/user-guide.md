@@ -344,7 +344,10 @@ Endpoints that share a **Role Tag** form a failover chain. When a request is
 routed to one of them and it fails — any HTTP status other than 200, or a
 connection error — the next endpoint in the chain is tried, in **Priority**
 order (1 first). Only when every candidate has failed does the request return an
-error.
+error. That error names each endpoint it tried, with the status and the
+provider's own reason (cut to 200 characters), so an endpoint that is out of
+credit or does not know the model says so. The same reason appears on the
+failed attempt in [Debug](#debug).
 
 There is deliberately no retryable/non-retryable distinction. Candidates may
 carry different models, keys and providers — a free OpenRouter key falling back
@@ -1842,8 +1845,13 @@ calls.
 `cache_read_input_tokens`), shown as a count and as a share of the prompt. A
 high share means the start of your prompt is staying identical from turn to
 turn — the `user_tail` injection position and summarization **Block Size** are
-the two settings that most affect it. Providers that do not report caching
-count as zero, so a missing figure is not proof that nothing was cached.
+the two settings that most affect it. When no upstream call reported a
+count, the tile reads **Not reported**. That is not a zero: a zero means the
+provider said that nothing was cached.
+
+![Cached: Not reported](media/gitv-debug-cached-not-reported.png)
+
+*The Run detail for a provider that gives no cached count, captured 2026-11-30.*
 
 Token counts come from the provider's own `usage` object where one is returned,
 and from an estimate where it is not. The two are never mixed silently: a run
@@ -1853,7 +1861,10 @@ measurement against a guess.
 **Upstream calls.** One row per call, labelled by purpose — `MAIN` for the
 Driver, `VERIFICATION_JUDGE`, `SUMMARIZER`, `MAP_STAGE` — with the endpoint,
 model, latency and token split. Failed failover attempts appear here too, since
-a run that tried two endpoints spent both latencies.
+a run that tried two endpoints spent both latencies. A failed attempt also
+shows the provider's own reason, such as `no router for requested model` or
+`Your prepayment credits are depleted`, so you can see why GitInTheVan moved on
+to the next endpoint.
 
 **Cantrips.** Every cantrip considered, whether it ran, and if not, why — most
 often that its tag was not present in the request.
