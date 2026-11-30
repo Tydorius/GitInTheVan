@@ -387,6 +387,13 @@ def _record_call(
     )
 
 
+def _note_detail(text: str, limit: int = 200) -> str:
+    """An upstream's reason, made to fit one line of the failure message the
+    client receives when every candidate has failed."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[:limit].rstrip() + "…"
+
+
 async def forward_llm_chain(
     body_json: dict[str, Any],
     chain: list[FailoverEndpoint],
@@ -413,6 +420,8 @@ async def forward_llm_chain(
             {"error": {"message": "No endpoint configured for this request", "type": "proxy_error"}},
             503,
         )
+
+    from app.services.debug_metrics import error_message
 
     effective_timeout = timeout or httpx.Timeout(settings.request_timeout, connect=10.0)
     forward_fn = _resolve_proxy_override("_do_forward", _do_forward)
@@ -509,12 +518,19 @@ async def forward_llm_chain(
                 status_code=0, response_data=None, error=str(exc)[:500],
                 purpose=purpose, stage_index=stage_index, rule_id=rule_id,
             )
-            failover_notes.append(f"'{candidate.endpoint_name}' failed with an exception")
+            failover_notes.append(
+                f"'{candidate.endpoint_name}' failed with an exception: "
+                f"{_note_detail(f'{type(exc).__name__}: {exc}')}"
+            )
             continue
 
+        # A non-200 carries the upstream's reason in its body. The call record
+        # has it too (record_llm_call reads it); the note repeats it, because
+        # the notes are all the client sees when every candidate has failed.
+        reason = "" if status_code == 200 else error_message(response_data)
         _record_call(
             body_json, candidate, idx, started,
-            status_code=status_code, response_data=response_data,
+            status_code=status_code, response_data=response_data, error=reason[:500],
             purpose=purpose, stage_index=stage_index, rule_id=rule_id,
         )
 
@@ -530,7 +546,10 @@ async def forward_llm_chain(
             "Failover: endpoint '%s' (%s) returned %d, trying next",
             candidate.endpoint_name, upstream_url, status_code,
         )
-        failover_notes.append(f"'{candidate.endpoint_name}' returned HTTP {status_code}")
+        note = f"'{candidate.endpoint_name}' returned HTTP {status_code}"
+        if reason:
+            note += f": {_note_detail(reason)}"
+        failover_notes.append(note)
 
     logger.warning("Failover: all %d endpoint(s) exhausted", len(chain))
     return (

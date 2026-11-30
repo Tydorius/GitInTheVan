@@ -82,7 +82,14 @@ def record_llm_call(
     The metrics row is written even when debug is off (the persistent tables
     are the product feature, the trace is a diagnostic); ``rule_id`` names the
     verification rule on judge calls so cost joins against verdicts.
+
+    A caller that passes ``error`` is taken at its word. Otherwise a non-200
+    response gets the upstream's reason from its body (``error_message``),
+    truncated like the exception paths truncate theirs.
     """
+    if status_code != 200 and not error:
+        error = error_message(response_data)[:500]
+
     usage = extract_usage(response_data)
     if usage is None:
         usage = _estimate_usage(messages, response_data)
@@ -230,6 +237,31 @@ def _resolved_model(response_data: dict[str, Any] | None) -> str:
         model = response_data.get("model")
         if isinstance(model, str):
             return model
+    return ""
+
+
+def error_message(response_data: Any) -> str:
+    """The upstream's reason from an error response, whichever of the common
+    shapes it arrived in. Empty when the body carries none.
+
+    Read here rather than at each call site: a non-200 that came back as a
+    response instead of raising was recorded as a bare status, because the
+    body was read for ``usage`` only. An endpoint out of credit showed "400"
+    and nothing else while the user's chats failed over to another model.
+    """
+    if not isinstance(response_data, dict):
+        return ""
+    error = response_data.get("error")
+    if isinstance(error, dict):
+        message = error.get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    if isinstance(error, str) and error.strip():
+        return error.strip()
+    for key in ("message", "detail"):
+        value = response_data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return ""
 
 

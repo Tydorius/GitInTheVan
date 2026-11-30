@@ -137,7 +137,7 @@ def _calls_section(calls: list[dict]) -> list[str]:
             tokens += " (est)"
         status = str(c.get("status_code", ""))
         if c.get("error"):
-            status += f" — {c['error'][:80]}"
+            status += f" — {_cell(c['error'])[:80]}"
         out.append(
             f"| {i} | {c.get('purpose', '')} | {c.get('endpoint_name', '') or '—'} "
             f"| `{c.get('model_resolved', '') or '—'}` | {_ms(c.get('latency_ms'))} "
@@ -485,6 +485,16 @@ def _ms(value: Any) -> str:
 
 def _pct(value: Any) -> str:
     return "" if value is None else f"{value}%"
+
+
+def _cell(text: str) -> str:
+    """Upstream text for a Markdown table cell: one line, pipes escaped.
+
+    A provider's reason is not written for a table. One with a line break
+    splits the row and one with a pipe ends the cell, so the rest of the
+    reason renders as later columns of the report.
+    """
+    return " ".join(str(text).split()).replace("|", "\\|")
 
 
 def _fence(text: str, lang: str = "") -> str:
