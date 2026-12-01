@@ -182,6 +182,14 @@ you no longer need them.
   maintenance page binds the same port and answers every path. The deploy exit
   code is not trusted on its own either: it exits `0` when the port is already
   in use.
+- The macOS and Linux update scripts end the same way, so `upgrade` cannot run
+  one over SSH in the foreground: the session stays open until the harness
+  times out, long after the update has finished (both targets, 2026-11-30).
+  `remote/run-updater-posix.sh` backgrounds the script and returns once
+  `data/gitv.pid` names a live process other than the server that ran before
+  the update. If the script exits first or runs out of time (1800 s), the
+  helper stops it and any maintenance page it started, and the step fails with
+  the tail of its output.
 - `ADMIN_PASSWORD` must satisfy the app's own rules: 8+ characters with at least
   one letter and one digit. The harness checks this before provisioning rather
   than letting `/api/auth/setup` fail with a bare 400.

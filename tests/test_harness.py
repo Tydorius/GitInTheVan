@@ -594,6 +594,70 @@ class TestUpgradeSubcommand:
         with pytest.raises(harness.HarnessError, match="could not read the live database counts"):
             harness.cmd_upgrade({"BRANCH": "main"}, win, DeafTransport(), state, args)
 
+    # ---- posix targets ----
+
+    @staticmethod
+    def _posix_state(name: str):
+        target = harness.TargetSpec(name=name, dest="box", folder="~/github", kind="posix")
+        state = harness.RunState(
+            run_id=f"r-{name}-upg", target=name, kind="posix", dest="box",
+            run_dir=f"/home/tester/github/_gitv-testruns/r-{name}-upg",
+            branch="main", port=8100, mock_port=8199,
+        )
+        return target, state
+
+    @pytest.mark.parametrize("name", ["linux", "macos"])
+    def test_posix_upgrade_never_runs_the_update_script_in_the_foreground(self, monkeypatch, tmp_path, name):
+        """The posix update scripts end in a foreground server.
+
+        Run over SSH in the foreground they never return. On 2026-11-30 both
+        targets finished every step and restarted the server, and the harness
+        sat on the open session until it timed out. The remote helper
+        backgrounds the script and reports the restart instead.
+        """
+        target, state = self._posix_state(name)
+        monkeypatch.setattr(harness, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(harness, "wait_healthy", lambda base, timeout=300: True)
+
+        commands: list[str] = []
+        pushed: list[str] = []
+        harness.cmd_upgrade(
+            {"BRANCH": "main"}, target, self._transport(commands, pushed), state,
+            type("A", (), {"upgrade_to": "main"})(),
+        )
+
+        helper = f"{state.run_dir}/run-updater-posix.sh"
+        assert helper in pushed, "the helper must reach the run directory"
+        script = f"update-{name}.sh"
+        assert all(script not in c for c in commands), (
+            f"the update script was invoked directly: {next(c for c in commands if script in c)}"
+        )
+        runs = [c for c in commands if helper in c]
+        assert runs == [f"bash {helper} {state.run_dir} {state.port} 1800"], runs
+        assert pushed.index(helper) < commands.index(runs[0]), "the helper must be on the target before it is run"
+        # Teardown stops the restarted server through this file, so it has to be
+        # refreshed from the pid the new server wrote, after the helper returned.
+        refresh = next(i for i, c in enumerate(commands) if ".server.pid" in c and "gitv.pid" in c)
+        assert refresh > commands.index(runs[0])
+        assert "upgraded to main" in state.notes
+
+    def test_a_posix_update_script_that_never_restarted_the_server_fails_the_upgrade(self, monkeypatch, tmp_path):
+        target, state = self._posix_state("linux")
+        monkeypatch.setattr(harness, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(harness, "wait_healthy", lambda base, timeout=300: True)
+        inner = self._transport([], [])
+
+        def run(cmd, check=False, timeout=60):
+            if "run-updater-posix.sh" in cmd:
+                return type("P", (), {"returncode": 124, "stdout": "", "stderr": "did not restart the server"})()
+            return inner.run(cmd, check=check, timeout=timeout)
+
+        transport = type("T", (), {"run": staticmethod(run), "push": inner.push})()
+        args = type("A", (), {"upgrade_to": "main"})()
+        with pytest.raises(harness.HarnessError, match=r"(?s)updater script exited 124 on linux.*did not restart"):
+            harness.cmd_upgrade({"BRANCH": "main"}, target, transport, state, args)
+        assert "upgraded to main" not in state.notes
+
 
 class TestUpdaterBackupGate:
     """The pure half of the upgrade step's backup check."""
@@ -674,6 +738,215 @@ class TestUpdaterBackupGate:
         assert harness.db_counts_command(windows, "E:/r/x", "E:/r/x/GitInTheVan", "backup") == (
             "& 'E:\\r\\x\\GitInTheVan\\.venv\\Scripts\\python.exe' 'E:\\r\\x\\db_counts.py' "
             "'E:\\r\\x\\GitInTheVan' backup"
+        )
+
+
+class TestUpdaterHandover:
+    """The remote helper that runs an update script on a posix target, for real.
+
+    testing/remote/run-updater-posix.sh is run by bash against a stand-in
+    install whose update script has the shape of the real one at the point
+    that decides each outcome. Everything happens inside one shell: the
+    stand-in processes are started, checked on and stopped by the same bash,
+    because Git Bash numbers processes differently from Windows, so a pid
+    Python started could not be checked on from the shell.
+    """
+
+    HELPER = ROOT / "testing" / "remote" / "run-updater-posix.sh"
+    # Longer than any test; short enough that a stand-in the helper failed to
+    # stop is gone on its own soon after.
+    FOREVER = "sleep 60"
+
+    # One upgrade through the real helper. Prints what it left behind as
+    # KEY=VALUE lines; every stand-in process is stopped on exit.
+    DRIVER = """#!/bin/bash
+tmp='<<TMP>>'
+command -v cygpath >/dev/null 2>&1 && tmp=$(cygpath -u "$tmp")
+run_dir="$tmp/run"
+mkdir -p "$run_dir/GitInTheVan/scripts" "$run_dir/GitInTheVan/data"
+cat > "$run_dir/GitInTheVan/scripts/update-linux.sh" <<'STANDIN'
+<<UPDATER>>
+STANDIN
+# The helper picks the update script by `uname -s`.
+mkdir -p "$tmp/bin"
+printf '#!/bin/bash\\necho Linux\\n' > "$tmp/bin/uname"
+chmod +x "$tmp/bin/uname"
+export PATH="$tmp/bin:$PATH"
+
+pid_file="$run_dir/GitInTheVan/data/gitv.pid"
+maint_pid_file="$run_dir/GitInTheVan/data/_maintenance.pid"
+OLD=""; NEW=""; BYSTANDER=""
+cleanup() {
+    for p in "$OLD" "$NEW" "$BYSTANDER" $(cat "$run_dir/.deploy.pid" 2>/dev/null); do
+        kill "$p" 2>/dev/null
+    done
+}
+trap cleanup EXIT
+
+# The server provisioning left running: alive, and named in the pid file.
+<<FOREVER>> &
+OLD=$!
+echo "$OLD" > "$pid_file"
+<<SETUP>>
+
+start=$(date +%s)
+bash '<<HELPER>>' "$run_dir" 8100 <<TIMEOUT>> >"$tmp/out.txt" 2>"$tmp/err.txt"
+rc=$?
+end=$(date +%s)
+# A kill is a request: let anything the helper stopped be gone before asking.
+sleep 1
+
+alive() { if [ -n "$1" ] && kill -0 "$1" 2>/dev/null; then echo yes; else echo no; fi; }
+NEW=$(cat "$pid_file" 2>/dev/null)
+UPDATER=$(cat "$run_dir/.deploy.pid" 2>/dev/null)
+
+echo "RC=$rc"
+echo "SECONDS=$((end - start))"
+echo "OLD_ALIVE=$(alive "$OLD")"
+echo "NEW_IS_OLD=$([ "$NEW" = "$OLD" ] && echo yes || echo no)"
+echo "NEW_ALIVE=$(alive "$NEW")"
+echo "UPDATER_ALIVE=$(alive "$UPDATER")"
+<<REPORT>>
+echo "--- helper stdout"
+cat "$tmp/out.txt"
+echo "--- helper stderr"
+cat "$tmp/err.txt"
+exit $rc
+"""
+
+    # Stand-ins: the shape of the real script at the point that decides one
+    # outcome. None of them `exec`s what blocks them, because neither does the
+    # real one: it waits on a foreground child, and so stays the child's
+    # parent. (Under Git Bash an `exec` is emulated, and a kill that lands
+    # during one is lost -- which made a mutation survive one round in three.)
+    RESTARTED = """#!/bin/bash
+# The real script's tail: the old server's pid file goes, the new server is
+# started, and the script then blocks for the whole of its lifetime.
+rm -f data/gitv.pid
+sleep 60 &
+echo $! > data/gitv.pid
+sleep 60
+"""
+
+    EXITED_EARLY = """#!/bin/bash
+echo "[2/6] Installing dependencies..."
+echo "ERROR: pip install failed (stand-in)" >&2
+exit 3
+"""
+
+    NEVER_RESTARTED = """#!/bin/bash
+# Still on an early step: the old server is untouched, and so is its pid file.
+sleep 60
+"""
+
+    PAGE_LEFT_BEHIND = """#!/bin/bash
+# The maintenance page is started early and outlives a script that dies.
+sleep 60 &
+echo $! > data/_maintenance.pid
+exit 3
+"""
+
+    # A pid file left by some earlier run, naming a process that has nothing
+    # to do with this one.
+    STALE_PAGE_FILE = """sleep 60 &
+BYSTANDER=$!
+echo "$BYSTANDER" > "$maint_pid_file"
+"""
+
+    BYSTANDER_REPORT = """echo "BYSTANDER_ALIVE=$(alive "$BYSTANDER")"
+echo "MAINT_ALIVE=$(alive "$(cat "$maint_pid_file" 2>/dev/null)")"
+"""
+
+    @classmethod
+    def _drive(cls, tmp_path: Path, updater: str, *, timeout: int = 60,
+               setup: str = "", report: str = "") -> dict:
+        driver = (
+            cls.DRIVER
+            .replace("<<TMP>>", tmp_path.as_posix())
+            .replace("<<UPDATER>>", updater.strip("\n"))
+            .replace("<<HELPER>>", cls.HELPER.as_posix())
+            .replace("<<FOREVER>>", cls.FOREVER)
+            .replace("<<TIMEOUT>>", str(timeout))
+            .replace("<<SETUP>>", setup.strip("\n"))
+            .replace("<<REPORT>>", report.strip("\n"))
+        )
+        path = tmp_path / "drive.sh"
+        path.write_text(driver, encoding="utf-8", newline="\n")
+        bash = shutil.which("bash")
+        if not bash:
+            pytest.skip("bash unavailable")
+        proc = subprocess.run([bash, path.as_posix()], capture_output=True, text=True, timeout=180)
+
+        facts = {}
+        reported = proc.stdout.split("--- helper stdout", 1)[0]
+        for line in reported.splitlines():
+            key, sep, value = line.partition("=")
+            assert sep, f"the driver did not get as far as reporting: {proc.stdout!r} {proc.stderr!r}"
+            facts[key] = value
+        facts["rc"] = str(proc.returncode)
+        return facts
+
+    def test_it_returns_once_the_server_has_been_restarted(self, tmp_path):
+        facts = self._drive(tmp_path, self.RESTARTED)
+
+        assert facts["rc"] == "0"
+        assert facts["NEW_IS_OLD"] == "no" and facts["NEW_ALIVE"] == "yes"
+        # The update script fronts the restarted server, as the deploy script
+        # did the first one, and teardown stops the server through this file.
+        assert facts["UPDATER_ALIVE"] == "yes", "the helper must not stop a script that succeeded"
+        assert facts["OLD_ALIVE"] == "yes"
+
+    def test_a_script_that_exits_early_is_reported_with_its_own_status(self, tmp_path):
+        """And a stale maintenance pid file is not acted on.
+
+        The file may be left by an earlier run. It is removed before the
+        launch, so one that exists afterwards was written by this run; without
+        that the helper would kill whatever process the stale file named.
+        """
+        facts = self._drive(
+            tmp_path, self.EXITED_EARLY, setup=self.STALE_PAGE_FILE, report=self.BYSTANDER_REPORT,
+        )
+
+        assert facts["rc"] == "3", facts
+        assert facts["OLD_ALIVE"] == "yes" and facts["NEW_IS_OLD"] == "yes"
+        assert facts["UPDATER_ALIVE"] == "no"
+        assert facts["BYSTANDER_ALIVE"] == "yes", "a process named by a stale pid file was killed"
+
+    def test_the_old_server_still_running_is_not_mistaken_for_the_restart(self, tmp_path):
+        """Until the update reaches the old server, its pid file is still true.
+
+        A helper that took "the pid file names a live process" as the
+        hand-over would return while the update had hardly begun, and the
+        harness would then read the old server's pid into `.server.pid` and
+        judge the backup before one existed.
+        """
+        facts = self._drive(tmp_path, self.NEVER_RESTARTED, timeout=4)
+
+        assert facts["rc"] == "124", facts
+        assert int(facts["SECONDS"]) >= 4, "it gave up before the timeout rather than waiting"
+        assert facts["UPDATER_ALIVE"] == "no", "a script that ran out of time must be stopped"
+        assert facts["OLD_ALIVE"] == "yes"
+
+    def test_a_maintenance_page_left_holding_the_port_is_stopped(self, tmp_path):
+        """Teardown knows neither pid, and the page would hold the run port
+        for every later run on the machine."""
+        facts = self._drive(tmp_path, self.PAGE_LEFT_BEHIND, report=self.BYSTANDER_REPORT)
+
+        assert facts["rc"] == "3", facts
+        assert facts["MAINT_ALIVE"] == "no"
+
+    @pytest.mark.parametrize("name", ["linux", "macos"])
+    def test_the_real_update_scripts_keep_what_the_helper_relies_on(self, name):
+        text = (ROOT / "scripts" / f"update-{name}.sh").read_text(encoding="utf-8")
+
+        # The old server's pid file goes when the server is stopped, so the
+        # file cannot name a live process again before the new server writes it.
+        assert 'rm -f "$GITV_ROOT/data/gitv.pid"' in text
+        # And the script blocks for the server's lifetime, which is why it
+        # cannot be run in the foreground at all.
+        assert text.rstrip().endswith('-m app.main >> "$GITV_ROOT/data/logs/server-stdout.log" 2>&1'), (
+            f"update-{name}.sh no longer ends by running the server in the foreground; the "
+            "helper's way of running it may no longer be needed, or no longer right"
         )
 
 

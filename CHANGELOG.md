@@ -2,6 +2,21 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.53.1] - 2026-11-30
+
+Updater data-safety release. The update scripts' own backups were incomplete on every platform. No application code changed.
+
+### Fixed
+
+- **The updaters' backups now hold the whole database.** All three update scripts (`update-windows.bat`, `update-linux.sh`, `update-macos.sh`) backed up only `data/gitinthevan.db`. The database keeps its changes in `gitinthevan.db-wal` until a checkpoint, and the updater force-kills the server first, so that file still held everything written since the last checkpoint. The copy was a valid database that passed an integrity check, so nothing looked wrong.
+  - **How much was missing: everything since the last checkpoint.** Nothing in GitInTheVan ever runs a checkpoint, so that means everything since the server was last stopped cleanly, or since the log last reached SQLite's automatic limit (about 4 MB of changed pages). Measured in the test harness on a freshly installed instance: every table in the old updater's backup was empty, users and migrations included. The 0.53.0 release test saw a milder 76 migrations against 79 only because that install had been restarted at some point.
+  - **The fix.** The scripts now back up through SQLite's own backup API, the same call the in-app scheduled backups use, which reads through the log and writes one complete file. If the install's Python cannot run, they copy the main file together with its log and shared-memory files instead, so a broken install still gets a usable backup; restore those three together.
+  - **Backups made by earlier updaters** (`data/gitinthevan_backup_*.db` from before this release) **were made the old way.** One opens without a complaint; what it holds is the database as it was at its last checkpoint. Check what is in one before restoring from it, and take a fresh backup first (Admin → Backup). The in-app backups under `data/backups/` were never affected.
+- **Pruned updater backups take their side-car files with them.** Only backups made by the fallback above have side-cars.
+- **Test harness:**
+  - The upgrade step now compares the updater's backup with the database and fails the run when rows are missing. It says so when the check could not tell anything (nothing un-checkpointed in the log), and warns instead of failing when the install being upgraded still has an updater from before this release.
+  - `upgrade` could never finish on the Linux and macOS targets. The update scripts end by running the server in the foreground, and the harness ran them over SSH in the foreground as well, so the session stayed open until the harness timed out, after the update itself had completed. A remote helper (`testing/remote/run-updater-posix.sh`) now backgrounds the script, returns once the server has restarted, and stops whatever the script left running when it did not.
+
 ## [0.53.0] - 2026-11-30
 
 Cantrip import release. A cantrip could be exported but never imported back. The Cantrips page now has an **Import** button that takes a GitInTheVan cantrip export, a pack file or a bare JanitorAI script; exports carry the cantrip's pipeline positions; and three settings that were silently dropped on the way through a content pack now survive every path. Two reports from the field are fixed as well: an endpoint's error message now reaches Debug, and a cached-token count the provider never gave no longer reads as zero.

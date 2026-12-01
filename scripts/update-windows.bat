@@ -173,12 +173,13 @@ REM /Y on the copies below because an unattended `copy` onto an existing
 REM target prompts, which hangs forever with stdin detached.
 set "BACKUP_NAME=data\gitinthevan_backup_%date:~-4,4%%date:~-10,2%%date:~-7,2%_%time:~0,2%%time:~3,2%%time:~6,2%.db"
 set "BACKUP_NAME=!BACKUP_NAME: =0!"
-REM SQLite's own backup API, not a file copy. The database runs in WAL mode,
-REM and after the force-kill above the -wal file still holds every page
-REM committed since the last checkpoint: a copy of the main file alone is a
-REM valid database missing recent data (2026-11-30, live: 76 migrations in the
-REM copy against 79 in the database). The API reads through the WAL and
-REM writes one complete file, like the in-app scheduled backups do.
+REM SQLite's own backup API, not a file copy. The database runs in WAL mode
+REM and nothing in the app ever checkpoints it, so after the force-kill above
+REM the -wal file still holds every page committed since the server was last
+REM stopped cleanly: a copy of the main file alone is a valid database missing
+REM all of that. On a fresh install in the test harness every table in such a
+REM copy was empty, users included (2026-11-30). The API reads through the WAL
+REM and writes one complete file, like the in-app scheduled backups do.
 REM Branching by label rather than nesting `if errorlevel`: see step 1.
 "%GITV_ROOT%\.venv\Scripts\python" -c "import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()" "%GITV_ROOT%\data\gitinthevan.db" "%GITV_ROOT%\!BACKUP_NAME!" >> "%LOG_FILE%" 2>&1
 if not errorlevel 1 goto :backup_done

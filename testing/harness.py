@@ -1177,9 +1177,14 @@ def cmd_upgrade(cfg: dict, target: TargetSpec, tr: Transport, state: RunState, a
             f"exit $p.ExitCode"
         )
     else:
+        # Not the update script over SSH in the foreground: on posix it ends
+        # in a foreground server and never returns, so the session stayed open
+        # until the harness timed out (both posix targets, 2026-11-30). The
+        # helper backgrounds it and returns once the server has restarted.
+        helper = f"{state.run_dir}/run-updater-posix.sh"
+        tr.push(REMOTE_DIR / "run-updater-posix.sh", helper)
         run_cmd = (
-            f"cd {shlex.quote(src)} && "
-            f"bash {shlex.quote(updater)} --auto {state.port}"
+            f"bash {shlex.quote(helper)} {shlex.quote(state.run_dir)} {state.port} 1800"
         )
 
     uproc = tr.run(run_cmd, check=False, timeout=1900)

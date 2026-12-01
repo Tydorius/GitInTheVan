@@ -175,12 +175,14 @@ echo
 echo "[2/6] Backing up database..."
 if [ -f "$GITV_ROOT/data/gitinthevan.db" ]; then
     BACKUP_NAME="data/gitinthevan_backup_$(date +%Y%m%d_%H%M%S).db"
-    # SQLite's own backup API, not a file copy. The database runs in WAL mode,
-    # and after the kill above the -wal file still holds every page committed
-    # since the last checkpoint: a copy of the main file alone is a valid
-    # database missing recent data (2026-11-30, live on Windows: 76 migrations
-    # in the copy against 79 in the database). The API reads through the WAL
-    # and writes one complete file, like the in-app scheduled backups do.
+    # SQLite's own backup API, not a file copy. The database runs in WAL mode
+    # and nothing in the app ever checkpoints it, so after the kill above the
+    # -wal file still holds every page committed since the server was last
+    # stopped cleanly: a copy of the main file alone is a valid database
+    # missing all of that. On a fresh install in the test harness every table
+    # in such a copy was empty, users included (2026-11-30). The API reads
+    # through the WAL and writes one complete file, like the in-app scheduled
+    # backups do.
     if ! BACKUP_ERR=$("$GITV_ROOT/.venv/bin/python" -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()' "$GITV_ROOT/data/gitinthevan.db" "$GITV_ROOT/$BACKUP_NAME" 2>&1); then
         # No usable Python: copy the main file WITH its WAL and shared-memory
         # files, so nothing recent is lost. Restore the three together.
