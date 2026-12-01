@@ -1044,3 +1044,132 @@ class TestDbCountsHelper:
         proc, report = self._run(tmp_path, "backup")
         assert proc.returncode == 1
         assert "error" in report
+
+    # ---- verify: the release procedure's check on a real install ----
+
+    @staticmethod
+    def _verify(root: Path, reference: Path):
+        helper = ROOT / "testing" / "remote" / "db_counts.py"
+        return subprocess.run(
+            [sys.executable, str(helper), str(root), "verify", str(reference)],
+            capture_output=True, text=True, timeout=120,
+        )
+
+    def _upgraded_install(self, tmp_path: Path, *, complete: bool, extra: str = ""):
+        """A database with a few more tables than `probe`, a saved reference
+        taken before the update, and the update's backup on disk.
+
+        `complete` is whether the update script backs up through the backup
+        API (as since 0.53.1) or copies the main file (as before). Returns
+        the open server connection, so the test can keep writing.
+        """
+        db, server = self._install(tmp_path)
+        for statement in (s.strip() for s in extra.split(";") if s.strip()):
+            server.execute(statement)
+        server.commit()
+        _, report = self._run(tmp_path, "live")
+        reference = tmp_path / "reference.json"
+        reference.write_text(json.dumps(report), encoding="utf-8")
+
+        data = tmp_path / "data"
+        backup = data / "gitinthevan_backup_20260101_000000.db"
+        if complete:
+            src = sqlite3.connect(db)
+            dst = sqlite3.connect(str(backup))
+            src.backup(dst)
+            dst.close()
+            src.close()
+        else:
+            shutil.copyfile(db, backup)
+        scripts = tmp_path / "scripts"
+        scripts.mkdir(exist_ok=True)
+        (scripts / "update-linux.sh").write_text(
+            "s.backup(d)\n" if complete else "cp data/gitinthevan.db backup.db\n", encoding="utf-8",
+        )
+        return server, reference
+
+    def test_verify_reports_a_backup_that_lost_rows_and_names_the_old_updater(self, tmp_path):
+        """What a pre-0.53.1 update script leaves behind on an install whose
+        newest rows are still in the write-ahead log."""
+        server, reference = self._upgraded_install(tmp_path, complete=False)
+        try:
+            proc = self._verify(tmp_path, reference)
+        finally:
+            server.close()
+
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "ROWS MISSING FROM THE BACKUP -- probe: 40 -> 12" in proc.stdout
+        assert "predates 0.53.1" in proc.stdout
+        assert "it held un-checkpointed rows" in proc.stdout
+        assert proc.stdout.rstrip().endswith("RESULT: LOSS -- find it before calling the release done")
+
+    def test_verify_passes_a_complete_backup_and_explains_what_came_after(self, tmp_path):
+        extra = (
+            "CREATE TABLE _migrations (name TEXT); INSERT INTO _migrations VALUES ('001'),('002'),('003');"
+            "CREATE TABLE audit_logs (id INTEGER);"
+        )
+        server, reference = self._upgraded_install(tmp_path, complete=True, extra=extra)
+        try:
+            # What an upgrade with one migration, and a server starting
+            # afterwards, write: nothing removed, a few rows added.
+            server.execute("INSERT INTO _migrations VALUES ('004')")
+            server.execute("INSERT INTO audit_logs VALUES (1), (2)")
+            server.commit()
+            proc = self._verify(tmp_path, reference)
+        finally:
+            server.close()
+
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "through SQLite's backup API" in proc.stdout
+        assert "backup vs database before the update: identical across 3 table(s)" in proc.stdout
+        assert "_migrations: 3 -> 4 (this release's migrations)" in proc.stdout
+        assert "audit_logs: 0 -> 2 (rows added since)" in proc.stdout
+        assert proc.stdout.rstrip().endswith("RESULT: OK")
+
+    def test_verify_fails_when_rows_vanish_unless_the_retention_cap_removed_them(self, tmp_path):
+        extra = "CREATE TABLE llm_call_metrics (id INTEGER); INSERT INTO llm_call_metrics VALUES (1),(2),(3);"
+        server, reference = self._upgraded_install(tmp_path, complete=True, extra=extra)
+        try:
+            server.execute("DELETE FROM llm_call_metrics WHERE id = 3")
+            server.commit()
+            pruned = self._verify(tmp_path, reference)
+            server.execute("DELETE FROM probe WHERE n < 5")
+            server.commit()
+            lost = self._verify(tmp_path, reference)
+        finally:
+            server.close()
+
+        assert pruned.returncode == 0, pruned.stdout
+        assert "llm_call_metrics: 3 -> 2 (rows the retention cap removed)" in pruned.stdout
+
+        assert lost.returncode == 1
+        assert "probe: 40 -> 35 (ROWS GONE SINCE THE BACKUP)" in lost.stdout
+
+    def test_verify_says_when_nothing_was_in_the_log_so_the_check_proves_nothing(self, tmp_path):
+        """A database with nothing un-checkpointed: a main-file copy is
+        complete too, so a match is not evidence. The report says so."""
+        db, server = self._install(tmp_path)
+        server.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        server.commit()
+        server.close()
+        _, report = self._run(tmp_path, "live")
+        reference = tmp_path / "reference.json"
+        reference.write_text(json.dumps(report), encoding="utf-8")
+        shutil.copyfile(db, tmp_path / "data" / "gitinthevan_backup_20260101_000000.db")
+        (tmp_path / "scripts").mkdir()
+        (tmp_path / "scripts" / "update-linux.sh").write_text("cp x y\n", encoding="utf-8")
+
+        proc = self._verify(tmp_path, reference)
+
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "cannot tell the two apart" in proc.stdout
+        assert "RESULT: OK" in proc.stdout
+
+    def test_verify_needs_a_reference_it_can_read(self, tmp_path):
+        assert self._verify(tmp_path, tmp_path / "absent.json").returncode == 2
+
+        junk = tmp_path / "junk.txt"
+        junk.write_text("not json\n", encoding="utf-8")
+        proc = self._verify(tmp_path, junk)
+        assert proc.returncode == 2
+        assert "not this script's `live` output" in proc.stderr

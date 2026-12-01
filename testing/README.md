@@ -86,6 +86,20 @@ Two things it says out loud rather than deciding for you:
   defect, not a regression in what such a run tests, so it is a warning and
   a note in the run record, not a failure.
 
+The same helper checks a real install being updated by hand. Save its
+reading before the update and verify it afterwards:
+
+```
+python testing/remote/db_counts.py <install root> live > pre-update.json
+python testing/remote/db_counts.py <install root> verify pre-update.json
+```
+
+`verify` compares the updater's backup with the saved reading (they must
+match exactly, because the backup is taken before anything else runs), then
+the database as it is now with the backup, and exits non-zero when a row is
+missing. The update script that runs is the one already on disk, so the
+first update after installing this check is still made by the older script.
+
 ### Jump hosts
 
 Set a jump per target rather than globally — a single `SSH_JUMP` would also

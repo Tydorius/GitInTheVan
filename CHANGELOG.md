@@ -2,7 +2,7 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
-## [0.53.1] - 2026-11-30
+## [0.53.1] - 2026-12-01
 
 Updater data-safety release. The update scripts' own backups were incomplete on every platform. No application code changed.
 
@@ -15,6 +15,7 @@ Updater data-safety release. The update scripts' own backups were incomplete on 
 - **Pruned updater backups take their side-car files with them.** Only backups made by the fallback above have side-cars.
 - **Test harness:**
   - The upgrade step now compares the updater's backup with the database and fails the run when rows are missing. It says so when the check could not tell anything (nothing un-checkpointed in the log), and warns instead of failing when the install being upgraded still has an updater from before this release.
+  - `remote/db_counts.py` gained a `verify` mode for checking a real install's update by hand: it compares the updater's backup with a reading saved before the update and exits non-zero when a row is missing.
   - `upgrade` could never finish on the Linux and macOS targets. The update scripts end by running the server in the foreground, and the harness ran them over SSH in the foreground as well, so the session stayed open until the harness timed out, after the update itself had completed. A remote helper (`testing/remote/run-updater-posix.sh`) now backgrounds the script, returns once the server has restarted, and stops whatever the script left running when it did not.
 
 ## [0.53.0] - 2026-11-30
