@@ -17,6 +17,7 @@ from app.services import snapshots
 from app.services.admin import get_admin_settings
 from app.services.content_guard import check_size, sanitize_and_log
 from app.services.llm_params import ParameterDef, params_from_api, params_to_api
+from app.services.timezones import iso_utc
 from app.services.verification import (
     check_response,
 )
@@ -343,7 +344,7 @@ async def export_rule(
         "resubmission_strategy": rule.resubmission_strategy,
         "author": "",
         "version": "1.0.0",
-        "updated": rule.updated_at.isoformat() if rule.updated_at else "",
+        "updated": iso_utc(rule.updated_at) if rule.updated_at else "",
     }
     slug = rule.name.lower().replace(" ", "_")[:64] or "rule"
     return Response(
@@ -385,7 +386,7 @@ async def list_logs(
                 severity=log.severity,
                 retries_used=log.retries_used,
                 approved=log.approved,
-                created_at=log.created_at.isoformat() if log.created_at else "",
+                created_at=iso_utc(log.created_at) if log.created_at else "",
             )
             for log in logs
         ],

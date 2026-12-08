@@ -1328,7 +1328,7 @@ stores — <code>context.chat_data</code> (per conversation), <code>context.cant
 write them; this page lets you see what has accumulated, fix a value,
 export or import bundles, and move a conversation's state elsewhere.</p>
 <p><img alt="The Storage page" src="media/gitv-storage-page.png"></p>
-<p><em>The Storage page: the chat-data card with a conversation selected (left) and the global user-data card. Captured 2026-11-19.</em></p>
+<p><em>The Storage page: the chat-data card with a conversation selected, the cantrip-data card and the global user-data card. Each row keeps its Edit, Copy and Delete in view however long the value is; a long preview is trimmed with an ellipsis — click the row to expand the full value. Captured 2026-12-08.</em></p>
 <h3 id="chat-data">Chat Data</h3>
 <p>Grouped by conversation. Pick a conversation to see its keys and values;
 each row shows its size and last-update time. Click a row to expand its full
@@ -1716,6 +1716,7 @@ only.</p>
 <p><em>The Display Timezone control under Settings → Proxy Configuration, captured 2026-11-24.</em></p>
 <p>The <strong>Display Timezone</strong> dropdown (here under Proxy Configuration, and on the Debug page) chooses the timezone your own timestamps are shown in — <strong>Debug</strong>, <strong>Compare</strong> and <strong>Metrics</strong> all follow it. Leave it on <strong>Global default</strong> to inherit the admin's instance-wide setting (set in <a href="#admin">Admin → Server Logs</a>); when neither is set, timestamps render in your browser's local time. Values are IANA timezone names (<code>Europe/Berlin</code>, <code>America/New_York</code>, <code>UTC</code>…), validated when saved.</p>
 <p>The admin's global setting also — and separately — controls the timezone written into the server's log files and the audit log's timestamps, so logs and displays can agree without forcing every user onto one clock.</p>
+<p>Timestamps are stored in UTC and converted when they are displayed; the setting changes how a time reads, never what is stored. Pages that do not offer the setting (Storage, Memories, Verification logs, the admin <strong>Users</strong> and <strong>Backup</strong> tabs, Packs) always show your browser's local time.</p>
 <h3 id="pre-forward-order">Pre-Forward Order</h3>
 <p><img alt="Pre-Forward Order" src="media/gitv-settings-pipeline-order.png"></p>
 <p><em>The Pre-Forward Order card with an interleaved order: the Prompt Janitor cantrip first, then a lorebook, then another cantrip. Captured 2026-11-19.</em></p>

@@ -12,6 +12,7 @@ from app.models.api_key import ApiKey
 from app.models.user import User
 from app.routers._helpers import assert_owned_endpoint_id
 from app.services.auth import generate_api_key
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +62,8 @@ async def list_api_keys(
                 label=k.label,
                 endpoint_id=k.endpoint_id,
                 is_active=k.is_active,
-                created_at=k.created_at.isoformat() if k.created_at else "",
-                last_used_at=k.last_used_at.isoformat() if k.last_used_at else None,
+                created_at=iso_utc(k.created_at) if k.created_at else "",
+                last_used_at=iso_utc(k.last_used_at) if k.last_used_at else None,
             )
             for k in keys
         ]
@@ -92,7 +93,7 @@ async def create_api_key(
         endpoint_id=api_key.endpoint_id,
         is_active=api_key.is_active,
         api_key=raw_key,
-        created_at=api_key.created_at.isoformat() if api_key.created_at else "",
+        created_at=iso_utc(api_key.created_at) if api_key.created_at else "",
     )
 
 
@@ -132,6 +133,6 @@ async def toggle_api_key(
         label=api_key.label,
         endpoint_id=api_key.endpoint_id,
         is_active=api_key.is_active,
-        created_at=api_key.created_at.isoformat() if api_key.created_at else "",
-        last_used_at=api_key.last_used_at.isoformat() if api_key.last_used_at else None,
+        created_at=iso_utc(api_key.created_at) if api_key.created_at else "",
+        last_used_at=iso_utc(api_key.last_used_at) if api_key.last_used_at else None,
     )

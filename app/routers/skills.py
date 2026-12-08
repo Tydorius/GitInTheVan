@@ -14,6 +14,7 @@ from app.models.user import User
 from app.services import snapshots
 from app.services.admin import get_admin_settings
 from app.services.content_guard import check_size, sanitize_and_log
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,7 @@ def _skill_to_response(skill: Skill, endpoint_ids: list[str] | None = None) -> S
         budget_weight=skill.budget_weight,
         reserved_tokens=getattr(skill, "reserved_tokens", 0) or 0,
         endpoints=endpoint_ids or [],
-        created_at=skill.created_at.isoformat() if skill.created_at else "",
+        created_at=iso_utc(skill.created_at) if skill.created_at else "",
     )
 
 
@@ -308,7 +309,7 @@ async def export_skill(
         "reserved_tokens": getattr(s, "reserved_tokens", 0) or 0,
         "author": "",
         "version": "1.0.0",
-        "updated": s.updated_at.isoformat() if s.updated_at else "",
+        "updated": iso_utc(s.updated_at) if s.updated_at else "",
     }
     slug = s.name.lower().replace(" ", "_")[:64] or "skill"
     return Response(

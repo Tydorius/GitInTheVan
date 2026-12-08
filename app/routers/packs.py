@@ -28,6 +28,7 @@ from app.services.content_guard import (
 )
 from app.services.git_sync import GitCloneError, fetch_file_content, fetch_repo_info
 from app.services.safety_scanner import MAX_CONTENT_SIZE, scan_file
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ def _repo_to_response(r: LinkedRepo, counts: dict[str, int]) -> dict:
         name=r.name,
         url=r.url,
         branch=r.branch,
-        last_synced=r.last_synced.isoformat() if r.last_synced else None,
+        last_synced=iso_utc(r.last_synced) if r.last_synced else None,
         file_count=counts.get(r.id, 0),
     ).model_dump()
 
@@ -726,8 +727,8 @@ def _installed_to_dict(i: InstalledItem) -> dict:
         is_enabled=i.is_enabled,
         update_available=i.update_available,
         scan_result=i.scan_result,
-        created_at=i.created_at.isoformat() if i.created_at else "",
-        updated_at=i.updated_at.isoformat() if i.updated_at else "",
+        created_at=iso_utc(i.created_at) if i.created_at else "",
+        updated_at=iso_utc(i.updated_at) if i.updated_at else "",
     ).model_dump()
     data["local_id"] = i.local_id or ""
     data["link_mode"] = i.link_mode
@@ -989,7 +990,7 @@ async def _serialize_resource(
         data = {
             "name": obj.name, "description": obj.description or "",
             "entries": entry_list, "author": "", "version": "1.0.0",
-            "updated": obj.created_at.isoformat() if obj.created_at else "",
+            "updated": iso_utc(obj.created_at) if obj.created_at else "",
         }
         slug = _safe_slug(obj.name, "lorebook")
         return data, f"lorebooks/{slug}.json", {"path": f"lorebooks/{slug}.json", "type": "lorebook", **data}
@@ -1004,7 +1005,7 @@ async def _serialize_resource(
             "name": obj.name, "description": obj.description or "",
             "content": obj.content or "", "type": obj.type,
             "author": "", "version": "1.0.0",
-            "updated": obj.created_at.isoformat() if obj.created_at else "",
+            "updated": iso_utc(obj.created_at) if obj.created_at else "",
         }
         slug = _safe_slug(obj.name, "skill")
         return data, f"skills/{slug}.json", {"path": f"skills/{slug}.json", "type": "skill", **data}
@@ -1021,7 +1022,7 @@ async def _serialize_resource(
             "fire_position": obj.fire_position,
             "model": obj.model or "", "prompt": obj.prompt or "",
             "author": "", "version": "1.0.0",
-            "updated": obj.created_at.isoformat() if obj.created_at else "",
+            "updated": iso_utc(obj.created_at) if obj.created_at else "",
         }
         slug = _safe_slug(obj.name, "scenario_rule")
         return data, f"scenario_rules/{slug}.json", {"path": f"scenario_rules/{slug}.json", "type": "scenario_rule", **data}
@@ -1038,7 +1039,7 @@ async def _serialize_resource(
             "execution_order": obj.execution_order,
             "resubmission_strategy": obj.resubmission_strategy,
             "author": "", "version": "1.0.0",
-            "updated": obj.created_at.isoformat() if obj.created_at else "",
+            "updated": iso_utc(obj.created_at) if obj.created_at else "",
         }
         slug = _safe_slug(obj.name, "rule")
         return data, f"rules/{slug}.json", {"path": f"rules/{slug}.json", "type": "rule", **data}
@@ -1058,7 +1059,7 @@ async def _serialize_resource(
             "keep_recent": obj.keep_recent,
             "prompt": obj.prompt or "",
             "author": "", "version": "1.0.0",
-            "updated": obj.created_at.isoformat() if obj.created_at else "",
+            "updated": iso_utc(obj.created_at) if obj.created_at else "",
         }
         slug = _safe_slug(obj.name, "memory_rule")
         return data, f"memory_rules/{slug}.json", {
@@ -1084,7 +1085,7 @@ async def _serialize_resource(
         data = await serialize_map_to_export(db, obj)
         data.setdefault("author", "")
         data["version"] = data.get("version") or "1.0.0"
-        data["updated"] = obj.updated_at.isoformat() if obj.updated_at else ""
+        data["updated"] = iso_utc(obj.updated_at) if obj.updated_at else ""
         slug = _safe_slug(obj.name, "map")
         return data, f"maps/{slug}.json", {"path": f"maps/{slug}.json", "type": "map", **data}
 

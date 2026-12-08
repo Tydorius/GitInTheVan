@@ -40,6 +40,7 @@ from app.services.assistant.permissions import (
 from app.services.assistant.registry import GROUPS, visible_tools
 from app.services.assistant.schema import tool_schema
 from app.services.llm_params import ParameterDef, params_from_api, params_to_api
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -396,8 +397,8 @@ def _draft_to_item(row: Any) -> DraftItem:
         context_text=row.context_text,
         status=row.status,
         outcome_note=row.outcome_note,
-        created_at=row.created_at.isoformat() if row.created_at else "",
-        updated_at=row.updated_at.isoformat() if row.updated_at else "",
+        created_at=iso_utc(row.created_at) if row.created_at else "",
+        updated_at=iso_utc(row.updated_at) if row.updated_at else "",
     )
 
 

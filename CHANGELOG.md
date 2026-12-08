@@ -2,6 +2,18 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.53.2]
+
+Bug-fix release for two reports from the field. Every stored timestamp was shown as though it were UTC unless the wrong timezone was selected, and the Storage page's row actions could not be reached when a stored value was long.
+
+### Fixed
+
+- **Timestamps are shown in the timezone you selected.** On SQLite, the default database, and on MySQL and MariaDB, timestamps were sent to the browser without their zone, and a browser reads such a value as local time. Every stored time in the interface therefore read as the UTC clock face — five hours ahead on the US East coast in winter, for example. The **Display Timezone** setting from 0.49.0 could not correct this: it applied the zone's offset to an instant that was already wrong. PostgreSQL keeps the zone in the column and was not affected.
+  - **If you selected a timezone you do not live in to make the times look right, set it back to your own.** A user in Eastern time who had selected `Pacific/Honolulu` — exactly double their offset, which cancels the error — is what identified the fault. That selection now shows Honolulu time, as it says.
+  - Every timestamp the API returns now carries its offset (`+00:00`): Debug runs and sandboxes, the Debug exports, Storage, Metrics, the audit log, API keys, the user list, backups, snapshots, skills, verification rules and logs, content packs, cantrip exports, summaries, memory and scenario rules, tag groups, assistant conversations and the certificate dates on the admin Network tab. A test refuses any serializer that drops the offset again.
+  - Pages that show your browser's own time (Storage, Memories, Verification logs, the admin Users and Backup tabs, Packs and the snapshot history) are corrected by the same change. They do not follow the Display Timezone setting and still show browser-local time.
+- **Storage rows: Edit, Copy and Delete are reachable.** One long value made every row in its list wider than the card, and the card cut the buttons off at its right-hand edge. A row now shrinks to fit its card and trims the value preview with an ellipsis.
+
 ## [0.53.1] - 2026-12-01
 
 Updater data-safety release. The update scripts' own backups were incomplete on every platform. No application code changed.

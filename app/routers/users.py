@@ -39,6 +39,7 @@ from app.models.user_data import UserData
 from app.models.user_settings import UserSettings
 from app.models.verification import VerificationLog, VerificationRule
 from app.services.auth import generate_api_key, hash_password, validate_password_strength
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +93,7 @@ async def list_users(
                 username=u.username,
                 is_admin=u.is_admin,
                 is_disabled=u.is_disabled,
-                created_at=u.created_at.isoformat() if u.created_at else "",
+                created_at=iso_utc(u.created_at) if u.created_at else "",
             )
             for u in users
         ]
@@ -175,7 +176,7 @@ async def update_user(
         username=user.username,
         is_admin=user.is_admin,
         is_disabled=user.is_disabled,
-        created_at=user.created_at.isoformat() if user.created_at else "",
+        created_at=iso_utc(user.created_at) if user.created_at else "",
     )
 
 

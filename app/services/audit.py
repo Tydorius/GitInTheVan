@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit_log import AuditLog
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,7 @@ async def list_logs(
             "target_id": log.target_id,
             "details": log.details,
             "ip_address": log.ip_address,
-            "created_at": log.created_at.isoformat() if log.created_at else "",
+            "created_at": iso_utc(log.created_at) if log.created_at else "",
         }
         for log, username in rows
     ]

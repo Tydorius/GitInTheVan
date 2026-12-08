@@ -12,6 +12,7 @@ from app.models.conversation_summary import ConversationSummary
 from app.models.user import User
 from app.models.user_settings import UserSettings
 from app.routers._helpers import assert_owned_endpoint_id
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +127,8 @@ def _summary_to_response(s: ConversationSummary) -> SummaryResponse:
         message_count=s.message_count,
         token_estimate=s.token_estimate,
         boundary_hash=s.boundary_hash,
-        created_at=s.created_at.isoformat() if s.created_at else "",
-        updated_at=s.updated_at.isoformat() if s.updated_at else "",
+        created_at=iso_utc(s.created_at) if s.created_at else "",
+        updated_at=iso_utc(s.updated_at) if s.updated_at else "",
     )
 
 

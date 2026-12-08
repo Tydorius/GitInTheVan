@@ -1,8 +1,29 @@
 from __future__ import annotations
 
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_TIMEZONE_LENGTH = 64
+
+
+def iso_utc(value: datetime | date | None) -> str | None:
+    """Serialize a stored timestamp with its offset, as UTC.
+
+    Every timestamp column is ``DateTime(timezone=True)`` and every writer
+    stores UTC, but SQLite and MySQL read such a column back without a zone.
+    An offset-less date-time is then read as *local* time by any client, which
+    is how a correct zone selection still showed the wrong hour. A naive value
+    is UTC here; an aware one is converted. Returns ``None`` for ``None``, so
+    callers keep whatever empty-value convention their response already uses.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(UTC).isoformat()
+    # A calendar date has no zone to lose.
+    return value.isoformat()
 
 
 def validate_timezone(tz: str | None) -> str:

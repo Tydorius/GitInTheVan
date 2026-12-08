@@ -14,6 +14,7 @@ from app.routers._helpers import check_tag_unique, get_owned_or_404
 from app.services import snapshots
 from app.services.admin import get_admin_settings
 from app.services.content_guard import check_size, sanitize_and_log
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +230,7 @@ async def export_memory_rule(
         "prompt": rule.prompt or "",
         "author": "",
         "version": "1.0.0",
-        "updated": rule.updated_at.isoformat() if rule.updated_at else "",
+        "updated": iso_utc(rule.updated_at) if rule.updated_at else "",
     }
     slug = rule.name.lower().replace(" ", "_")[:64] or "memory_rule"
     return Response(

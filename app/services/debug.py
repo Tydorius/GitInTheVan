@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 from app.database import async_session
 from app.models.debug_exchange import DebugExchange
 from app.models.user_settings import UserSettings
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -495,11 +496,11 @@ def _serialize_exchange(e: DebugExchange) -> dict[str, Any]:
         "model": e.model,
         "label": e.label,
         "saved": e.saved,
-        "saved_at": e.saved_at.isoformat() if e.saved_at else "",
+        "saved_at": iso_utc(e.saved_at) if e.saved_at else "",
         "pipeline_data": pipeline_data,
         "response_content": e.response_content,
         "verification_data": json.loads(e.verification_data) if e.verification_data else {},
-        "created_at": e.created_at.isoformat() if e.created_at else "",
+        "created_at": iso_utc(e.created_at) if e.created_at else "",
     }
 
 

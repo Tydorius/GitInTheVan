@@ -150,7 +150,8 @@
 {:else}
   <div style="display: grid; gap: 4px;">
     {#each rows as row (row.id)}
-      <div style="border: 1px solid var(--border); border-radius: 4px; padding: 8px;">
+      <!-- min-width: 0 lets the row shrink to its card. Without it one long preview sets the width of every row and pushes the actions off the card. -->
+      <div style="border: 1px solid var(--border); border-radius: 4px; padding: 8px; min-width: 0;">
         {#if editingId === row.id}
           <div class="form-group">
             <label>Key</label>

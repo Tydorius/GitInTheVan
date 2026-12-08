@@ -12,6 +12,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from app.services.timezones import iso_utc
+
 logger = logging.getLogger(__name__)
 
 CERT_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "ssl"
@@ -192,8 +194,8 @@ def get_ssl_status() -> dict:
                 "issuer": cert.issuer.rfc4514_string(),
                 "is_ca": _is_ca_cert(cert),
                 "has_chain": _has_ca_in_file(LEAF_CERT_PATH),
-                "not_before": cert.not_valid_before_utc.isoformat() if hasattr(cert, "not_valid_before_utc") else cert.not_valid_before.isoformat(),
-                "not_after": cert.not_valid_after_utc.isoformat() if hasattr(cert, "not_valid_after_utc") else cert.not_valid_after.isoformat(),
+                "not_before": iso_utc(cert.not_valid_before_utc) if hasattr(cert, "not_valid_before_utc") else iso_utc(cert.not_valid_before),
+                "not_after": iso_utc(cert.not_valid_after_utc) if hasattr(cert, "not_valid_after_utc") else iso_utc(cert.not_valid_after),
             }
         except Exception as e:
             logger.warning("Could not read cert info: %s", e)

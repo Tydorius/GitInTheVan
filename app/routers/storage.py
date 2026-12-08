@@ -32,6 +32,7 @@ from app.models.user import User
 from app.models.user_data import UserData
 from app.services.admin import get_admin_settings
 from app.services.content_guard import check_size, sanitize_and_log
+from app.services.timezones import iso_utc
 
 router = APIRouter(prefix="/api/storage", tags=["storage"])
 
@@ -98,7 +99,7 @@ def _row_out(row: Any, full: bool = False) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": row.id,
         "key": row.key,
-        "updated_at": row.updated_at.isoformat() if row.updated_at else "",
+        "updated_at": iso_utc(row.updated_at) if row.updated_at else "",
     }
     if full:
         out["value"] = value
@@ -159,7 +160,7 @@ async def list_conversations(
             StorageConversation(
                 conversation_id=r.conversation_id,
                 key_count=int(r.key_count),
-                updated_at=r.updated_at.isoformat() if r.updated_at else "",
+                updated_at=iso_utc(r.updated_at) if r.updated_at else "",
             )
             for r in rows
         ],

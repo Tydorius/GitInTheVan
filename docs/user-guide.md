@@ -1542,7 +1542,7 @@ export or import bundles, and move a conversation's state elsewhere.
 
 ![The Storage page](media/gitv-storage-page.png)
 
-*The Storage page: the chat-data card with a conversation selected (left) and the global user-data card. Captured 2026-11-19.*
+*The Storage page: the chat-data card with a conversation selected, the cantrip-data card and the global user-data card. Each row keeps its Edit, Copy and Delete in view however long the value is; a long preview is trimmed with an ellipsis — click the row to expand the full value. Captured 2026-12-08.*
 
 ### Chat Data
 
@@ -2010,6 +2010,8 @@ Model configuration is per-endpoint — there is no model override here. Set the
 The **Display Timezone** dropdown (here under Proxy Configuration, and on the Debug page) chooses the timezone your own timestamps are shown in — **Debug**, **Compare** and **Metrics** all follow it. Leave it on **Global default** to inherit the admin's instance-wide setting (set in [Admin → Server Logs](#admin)); when neither is set, timestamps render in your browser's local time. Values are IANA timezone names (`Europe/Berlin`, `America/New_York`, `UTC`…), validated when saved.
 
 The admin's global setting also — and separately — controls the timezone written into the server's log files and the audit log's timestamps, so logs and displays can agree without forcing every user onto one clock.
+
+Timestamps are stored in UTC and converted when they are displayed; the setting changes how a time reads, never what is stored. Pages that do not offer the setting (Storage, Memories, Verification logs, the admin **Users** and **Backup** tabs, Packs) always show your browser's local time.
 
 ### Pre-Forward Order
 

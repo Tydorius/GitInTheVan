@@ -23,6 +23,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.cantrip import Cantrip
+from app.services.timezones import iso_utc
 
 # Integer columns are 32-bit signed on MySQL and PostgreSQL. SQLite accepts
 # more, so an unclamped value is a 500 on two dialects and silent on the third.
@@ -144,7 +145,7 @@ def serialize_cantrip(c: Cantrip) -> dict[str, Any]:
         "run_post_navigator": bool(c.run_post_navigator),
         "author": "",
         "version": "1.0.0",
-        "updated": stamp.isoformat() if stamp else "",
+        "updated": iso_utc(stamp) if stamp else "",
     }
 
 

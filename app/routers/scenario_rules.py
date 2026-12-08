@@ -15,6 +15,7 @@ from app.services import snapshots
 from app.services.admin import get_admin_settings
 from app.services.content_guard import check_size, sanitize_and_log
 from app.services.llm_params import ParameterDef, params_from_api, params_to_api
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,7 @@ def _rule_to_response(rule: ScenarioRule) -> ScenarioRuleResponse:
         parameters=params_to_api(rule.parameters_json),
         prompt=rule.prompt,
         is_active=rule.is_active,
-        created_at=rule.created_at.isoformat() if rule.created_at else "",
+        created_at=iso_utc(rule.created_at) if rule.created_at else "",
     )
 
 

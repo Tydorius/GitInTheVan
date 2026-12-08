@@ -26,6 +26,7 @@ from app.models.resource_snapshot import ResourceSnapshot
 from app.models.user import User
 from app.services import snapshots as snapshot_service
 from app.services.audit import log_action
+from app.services.timezones import iso_utc
 
 router = APIRouter(prefix="/api/snapshots", tags=["snapshots"])
 
@@ -83,7 +84,7 @@ def _to_item(row: ResourceSnapshot) -> SnapshotListItem:
         source=row.source,
         label=row.label,
         size_bytes=len(row.content_json or ""),
-        created_at=row.created_at.isoformat() if row.created_at else "",
+        created_at=iso_utc(row.created_at) if row.created_at else "",
     )
 
 

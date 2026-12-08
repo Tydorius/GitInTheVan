@@ -27,12 +27,22 @@ export const COMMON_TIMEZONES: TimezoneOption[] = [
   { value: 'Pacific/Auckland', label: 'Pacific/Auckland' },
 ];
 
+// A date-time with no offset is a stored timestamp whose zone was lost on the
+// way out of the database. Every stored value is UTC, and a browser reads the
+// bare string as local time, which is what made a correct zone selection show
+// the wrong hour. The API now sends the offset; this keeps older exports right.
+const WITHOUT_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+
+function parseTimestamp(iso: string): Date {
+  return new Date(WITHOUT_OFFSET.test(iso) ? `${iso}Z` : iso);
+}
+
 export function formatTimestamp(
   iso: string | null | undefined,
   timeZone: string | null | undefined = undefined,
 ): string {
   if (!iso) return '';
-  const d = new Date(iso);
+  const d = parseTimestamp(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
   const tz = timeZone ? timeZone.trim() : '';
   if (tz) {

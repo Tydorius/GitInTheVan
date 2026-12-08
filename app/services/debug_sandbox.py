@@ -42,6 +42,7 @@ from app.models.conversation_summary import ConversationSummary
 from app.models.debug_sandbox import DebugSandbox
 from app.models.memory import Memory
 from app.services.debug import get_exchange, latest_exchange_id
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -340,8 +341,8 @@ def _serialize(s: DebugSandbox) -> dict[str, Any]:
         "message_count": len(messages),
         "model": s.model,
         "run_count": s.run_count,
-        "last_run_at": s.last_run_at.isoformat() if s.last_run_at else "",
-        "created_at": s.created_at.isoformat() if s.created_at else "",
+        "last_run_at": iso_utc(s.last_run_at) if s.last_run_at else "",
+        "created_at": iso_utc(s.created_at) if s.created_at else "",
     }
 
 

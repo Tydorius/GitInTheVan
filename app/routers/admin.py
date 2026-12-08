@@ -16,7 +16,7 @@ from app.services.admin import (
     update_admin_settings,
 )
 from app.services.audit import count_logs, list_logs
-from app.services.timezones import validate_timezone
+from app.services.timezones import iso_utc, validate_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -666,8 +666,8 @@ def _backup_run_to_response(run) -> "BackupRunResponse":
         file_path=run.file_path,
         size_bytes=run.size_bytes,
         error_message=run.error_message,
-        started_at=run.started_at.isoformat(),
-        completed_at=run.completed_at.isoformat() if run.completed_at else None,
+        started_at=iso_utc(run.started_at),
+        completed_at=iso_utc(run.completed_at) if run.completed_at else None,
     )
 
 

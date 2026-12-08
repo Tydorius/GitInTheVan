@@ -60,6 +60,7 @@ from app.services.content_guard import (
     log_scan_findings,
     sanitize_text,
 )
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +239,7 @@ async def _admin_setting(db: AsyncSession, name: str, fallback: int) -> int:
 
 def _json_safe(value: Any) -> Any:
     if isinstance(value, (datetime, date)):
-        return value.isoformat()
+        return iso_utc(value)
     return value
 
 

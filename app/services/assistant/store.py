@@ -21,6 +21,7 @@ from sqlalchemy import func, select
 
 from app.database import async_session
 from app.models.assistant_conversation import AssistantConversation
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +57,8 @@ def to_dict(row: AssistantConversation, *, include_messages: bool = True) -> dic
         "completion_tokens": row.completion_tokens,
         "llm_calls": row.llm_calls,
         "tool_calls": row.tool_calls,
-        "created_at": row.created_at.isoformat() if row.created_at else "",
-        "updated_at": row.updated_at.isoformat() if row.updated_at else "",
+        "created_at": iso_utc(row.created_at) if row.created_at else "",
+        "updated_at": iso_utc(row.updated_at) if row.updated_at else "",
     }
     if include_messages:
         out["messages"] = loads(row.messages_json, [])
@@ -276,8 +277,8 @@ def _markdown(row: AssistantConversation) -> str:
 
     lines: list[str] = [f"# {row.title or 'Assistant conversation'}", ""]
     lines.append(f"- Conversation: `{row.id}`")
-    lines.append(f"- Created: {row.created_at.isoformat() if row.created_at else ''}")
-    lines.append(f"- Updated: {row.updated_at.isoformat() if row.updated_at else ''}")
+    lines.append(f"- Created: {iso_utc(row.created_at) if row.created_at else ''}")
+    lines.append(f"- Updated: {iso_utc(row.updated_at) if row.updated_at else ''}")
     lines.append(
         f"- Usage: {row.llm_calls} LLM calls, {row.tool_calls} tool calls, "
         f"{row.prompt_tokens} prompt / {row.completion_tokens} completion tokens"

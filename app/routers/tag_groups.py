@@ -12,6 +12,7 @@ from app.dependencies import get_current_user
 from app.models.tag_group import TagGroup, TagGroupMember
 from app.models.user import User
 from app.services.content_guard import check_size, sanitize_and_log
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ def _group_to_response(group: TagGroup) -> GroupResponse:
             MemberResponse(id=m.id, member_type=m.member_type, member_id=m.member_id)
             for m in group.members
         ],
-        created_at=group.created_at.isoformat() if group.created_at else "",
+        created_at=iso_utc(group.created_at) if group.created_at else "",
     )
 
 

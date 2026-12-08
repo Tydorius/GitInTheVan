@@ -33,6 +33,7 @@ from app.models.lorebook_entry import LorebookEntry
 from app.models.metrics import LlmCallMetric, PromptObjectMetric
 from app.models.skill import Skill
 from app.services.debug import run_source
+from app.services.timezones import iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -293,7 +294,7 @@ def _row_dict(r: PromptObjectMetric | LlmCallMetric) -> dict[str, Any]:
         "chat_id": r.chat_id,
         "context": r.context,
         "is_retry": r.is_retry,
-        "created_at": r.created_at.isoformat() if r.created_at else "",
+        "created_at": iso_utc(r.created_at) if r.created_at else "",
     }
 
 
