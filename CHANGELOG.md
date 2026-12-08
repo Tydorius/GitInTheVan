@@ -2,7 +2,7 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
-## [0.53.2]
+## [0.53.2] - 2026-12-08
 
 Bug-fix release for two reports from the field. Every stored timestamp was shown as though it were UTC unless the wrong timezone was selected, and the Storage page's row actions could not be reached when a stored value was long.
 
