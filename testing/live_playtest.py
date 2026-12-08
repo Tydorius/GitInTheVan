@@ -4,12 +4,18 @@
 Boots a throwaway GitInTheVan server with a fresh temporary SQLite database on
 a free local port (never touching the live install's data/ directory), wires up
 real endpoints, cantrips, lorebooks, verification rules, tag groups, and maps,
-and exercises 8 full multi-turn roleplay loops against the live models.
+and exercises nine scenarios: eight full multi-turn roleplay loops against the
+live models, and a context-window check (9) that needs no model server.
 
 Usage:
     .venv/Scripts/python.exe testing/live_playtest.py
     .venv/Scripts/python.exe testing/live_playtest.py --driver-model qwen3-6-35b --navigator-model deckard
     .venv/Scripts/python.exe testing/live_playtest.py --llm-url http://10.0.0.139:8080 --report report.json
+    .venv/Scripts/python.exe testing/live_playtest.py --only 9      # no model server needed
+
+The throwaway server starts in the repository this file belongs to, and what
+it writes under data/ lands in that tree's data/: run the copy that sits in the
+tree being tested, never the live install's.
 """
 
 from __future__ import annotations
@@ -22,8 +28,10 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import httpx
@@ -81,6 +89,56 @@ def _extract_sse_text(raw: str) -> str:
         if isinstance(delta.get("content"), str):
             chunks.append(delta["content"])
     return "".join(chunks)
+
+
+class _RecordingHandler(BaseHTTPRequestHandler):
+    """Answers like a chat-completion server and writes down each request's model."""
+
+    protocol_version = "HTTP/1.1"
+    owner: _RecordingUpstream
+
+    def log_message(self, fmt, *args):  # noqa: A003 - stdlib signature
+        pass
+
+    def do_POST(self):  # noqa: N802 - stdlib signature
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            body = json.loads(raw or b"{}")
+        except ValueError:
+            body = {}
+        self.owner.models.append(body.get("model"))
+        reply = json.dumps({
+            "id": "chatcmpl-playtest", "object": "chat.completion", "model": body.get("model"),
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(reply)))
+        self.end_headers()
+        self.wfile.write(reply)
+
+
+class _RecordingUpstream:
+    """An OpenAI-shaped stub that reports the model it was asked for.
+
+    Scenario 9 compares the injection budget with the model actually sent. No
+    real server tells that back, so the endpoint under test points here. Runs
+    in-process on a free port; stdlib only.
+    """
+
+    def __init__(self) -> None:
+        handler = type("BoundRecordingHandler", (_RecordingHandler,), {"owner": self})
+        self.models: list[str] = []
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
 
 
 class PlaytestRunner:
@@ -837,7 +895,94 @@ class PlaytestRunner:
             f"Persisted cell delta: {cell_delta}",
         ]
 
-    def run_all(self) -> list[ScenarioResult]:
+    def scenario_9_context_window_per_endpoint_and_model(self) -> list[str]:
+        """0.54.0. The injection budget takes the first of: the user's override,
+        the model's own entry, the endpoint's window, the model's name, 8,192 with
+        a warning. It follows the model actually sent, and an endpoint's Default
+        Model takes the place of whatever the client asked for. Needs no model
+        server: every endpoint here points at the recording stub."""
+        self._cleanup_resources()
+        upstream = _RecordingUpstream()
+        endpoint_ids: list[str] = []
+        settings = self.api("GET", "/api/settings")
+        assert settings.status_code == 200, settings.text
+        override_before = settings.json().get("context_window_override", 0)
+
+        def endpoint(name: str, **fields: Any) -> str:
+            """An endpoint on the stub, in a role tag of its own so no other chain
+            picks it up, and a proxy key bound to it."""
+            resp = self.api("POST", "/api/endpoints", json={
+                "name": name, "base_url": upstream.url, "api_key": "stub",
+                "role_tag": "custom", "custom_tag": f"playtest-9-{name}", **fields,
+            })
+            assert resp.status_code in (200, 201), resp.text
+            endpoint_ids.append(resp.json()["id"])
+            key = self.api("POST", "/api/api-keys", json={"label": f"playtest-9-{name}", "endpoint_id": resp.json()["id"]})
+            assert key.status_code in (200, 201), key.text
+            return key.json()["api_key"]
+
+        def budget(key: str, model: str, stream: bool = False) -> tuple[int, str, list[str], str]:
+            """One request: the window the budget used, its source, what went on the wire, the stage's line."""
+            upstream.models.clear()
+            status, _, _ = self._chat(
+                [{"role": "user", "content": "hello"}], chat_id="playtest-9", model=model, stream=stream, max_tokens=16,
+                extra_headers={"Authorization": f"Bearer {key}"},
+            )
+            assert status == 200, f"HTTP {status} for model {model!r}"
+            stage = next(s for s in self._latest_debug_stages() if s["name"] == "budget_preparation")
+            info = stage["metadata"]["budget"]
+            return info["context_window"], info["window_source"], list(upstream.models), stage["detail"]
+
+        try:
+            # The override outranks everything this scenario is about.
+            assert self.api("PUT", "/api/settings", json={"context_window_override": 0}).status_code == 200
+            with_default = endpoint("WindowedDefault", context_window=65536, default_model="deckard", models=[
+                {"name": "deckard", "context_window": 32000}, {"name": "wide", "context_window": 131072},
+            ])
+            per_model = endpoint("WindowedModels", models=[
+                {"name": "alpha", "context_window": 20000}, {"name": "beta", "context_window": 40000},
+            ])
+            by_endpoint = endpoint("WindowedEndpoint", context_window=65536)
+
+            # The endpoint's Default Model is what is sent, whatever the client asked for.
+            window, source, sent, detail = budget(with_default, "wide")
+            assert (window, source, sent) == (32000, "model", ["deckard"]), (window, source, sent)
+            window, source, sent, _ = budget(with_default, "deckard")
+            assert (window, source, sent) == (32000, "model", ["deckard"]), (window, source, sent)
+            # No Default Model: the client's model picks its own entry, streaming included.
+            window, source, sent, _ = budget(per_model, "beta")
+            assert (window, source, sent) == (40000, "model", ["beta"]), (window, source, sent)
+            stream_window, stream_source, stream_sent, _ = budget(per_model, "alpha", stream=True)
+            assert (stream_window, stream_source, stream_sent) == (20000, "model", ["alpha"]), (stream_window, stream_source, stream_sent)
+            # Nothing on the model: the endpoint's window.
+            endpoint_window, endpoint_source, endpoint_sent, _ = budget(by_endpoint, "gamma")
+            assert (endpoint_window, endpoint_source, endpoint_sent) == (65536, "endpoint", ["gamma"]), (endpoint_window, endpoint_source, endpoint_sent)
+            # Nothing anywhere: 8,192, and the warning reaches the Debug timeline.
+            window, source, sent, fallback_detail = budget(per_model, "gamma")
+            assert (window, source, sent) == (8192, "fallback", ["gamma"]), (window, source, sent)
+            assert fallback_detail.startswith("Context budget allocated -- ") and "'gamma'" in fallback_detail, fallback_detail
+            # The override still wins.
+            assert self.api("PUT", "/api/settings", json={"context_window_override": 7000}).status_code == 200
+            window, source, _, _ = budget(by_endpoint, "gamma")
+            assert (window, source) == (7000, "override"), (window, source)
+            return [
+                f"Default Model 'deckard' sent in place of 'wide': budget {32000} (model entry); stage line: {detail!r}",
+                f"Per-model entries: beta {40000}, alpha {stream_window} streaming ({stream_source}); wire {stream_sent}",
+                f"Endpoint window: {endpoint_window} ({endpoint_source}); wire {endpoint_sent}",
+                f"Fallback: 8192 with warning: {fallback_detail[:110]!r}",
+                "Override 7000 outranks the endpoint's 65536",
+            ]
+        finally:
+            self.api("PUT", "/api/settings", json={"context_window_override": override_before})
+            keys = self.api("GET", "/api/api-keys")
+            for item in ((keys.json().get("keys") or keys.json().get("api_keys") or []) if keys.status_code == 200 else []):
+                if str(item.get("label", "")).startswith("playtest-9-"):
+                    self.api("DELETE", f"/api/api-keys/{item['id']}")
+            for ep_id in endpoint_ids:
+                self.api("DELETE", f"/api/endpoints/{ep_id}")
+            upstream.close()
+
+    def run_all(self, only: set[int] | None = None) -> list[ScenarioResult]:
         scenarios = [
             ("1. Continuity + Store Deletes + N6 Prefix Scoping", self.scenario_1_continuity_and_prefix_scoping),
             ("2. Lorebooks (Word-Boundary Punctuation + Reserved Tokens + Dynamic)", self.scenario_2_lorebooks_and_dynamic),
@@ -847,7 +992,10 @@ class PlaytestRunner:
             ("6. 2-Stage Map + Final-Output Verification + Post-Navigator Tags", self.scenario_6_map_postnav_and_final_verification),
             ("7. Tag Groups (Colliding Prefix + activate_members) + Manual Pipeline Order", self.scenario_7_tag_groups_and_manual_pipeline_order),
             ("8. Live MUD Spatial World Engine (Base + Coordinate Delta Overlay)", self.scenario_8_live_mud_world_engine),
+            ("9. Context Window (endpoint, model entry, Default Model, fallback warning)", self.scenario_9_context_window_per_endpoint_and_model),
         ]
+        if only:
+            scenarios = [s for s in scenarios if int(s[0].split(".")[0]) in only]
         results: list[ScenarioResult] = []
         for name, fn in scenarios:
             t0 = time.monotonic()
@@ -871,7 +1019,9 @@ def main() -> int:
     parser.add_argument("--base-url", default="", help="Use an already-running GitInTheVan URL instead of booting a throwaway server")
     parser.add_argument("--public-repo", default=str(PUBLIC_REPO_DEFAULT), help="Path to GitInTheVan-Public repo for MUD kit playtest")
     parser.add_argument("--report", default="", help="Optional path to write JSON report")
+    parser.add_argument("--only", default="", help="Comma-separated scenario numbers to run, e.g. --only 9. Scenario 9 needs no model server.")
     args = parser.parse_args()
+    only = {int(n) for n in args.only.split(",") if n.strip()} or None
 
     proc: subprocess.Popen | None = None
     tmp_dir: tempfile.TemporaryDirectory | None = None
@@ -923,7 +1073,7 @@ def main() -> int:
         )
         try:
             runner.bootstrap()
-            results = runner.run_all()
+            results = runner.run_all(only=only)
         finally:
             runner.close()
 

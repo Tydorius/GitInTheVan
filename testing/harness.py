@@ -19,6 +19,7 @@ Stdlib only, on purpose: it must run before any virtualenv exists.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -1099,6 +1100,20 @@ def check_updater_backup(state: RunState, reference: dict, backup: dict) -> bool
     return bool(wal_held)
 
 
+def _release_steps():
+    """testing/remote/release_steps.py, by path: `testing/` is not a package.
+
+    The harness and the release procedure launch the Windows updater the same
+    way, so the command exists once, there.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "gitv_release_steps", REMOTE_DIR / "release_steps.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def cmd_upgrade(cfg: dict, target: TargetSpec, tr: Transport, state: RunState, args) -> None:
     """Test an in-place upgrade of a running throwaway install using the real updater.
 
@@ -1165,17 +1180,10 @@ def cmd_upgrade(cfg: dict, target: TargetSpec, tr: Transport, state: RunState, a
 
     say(f"running {updater} --auto {state.port}")
     if target.kind == "windows":
-        win_src = src.replace("/", "\\")
-        # Detached via Start-Process with no redirected pipes: the updater's
-        # maintenance page inherits open handles and would block piped stdout.
-        run_cmd = (
-            f"$p = Start-Process -FilePath 'cmd.exe' "
-            f"-ArgumentList '/c','\"{win_src}\\{updater}\" --auto {state.port}' "
-            f"-WorkingDirectory '{win_src}' -WindowStyle Hidden -PassThru; "
-            f"$p.WaitForExit(1800000) | Out-Null; "
-            f"if (-not $p.HasExited) {{ $p.Kill(); exit 124 }}; "
-            f"exit $p.ExitCode"
-        )
+        # Detached, with no redirected pipes: the updater's maintenance page
+        # inherits open handles and would block piped stdout. The command is
+        # shared with the release procedure's live-install upgrade.
+        run_cmd = _release_steps().updater_command(Path(src) / updater, Path(src), state.port, 1800)
     else:
         # Not the update script over SSH in the foreground: on posix it ends
         # in a foreground server and never returns, so the session stayed open

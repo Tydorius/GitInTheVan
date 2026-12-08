@@ -166,20 +166,28 @@ def verify_report(data: Path, root: Path, reference: dict) -> tuple[int, str]:
     return status, "\n".join(lines)
 
 
+def load_reference(path: Path) -> dict | None:
+    """The `live` reading saved in a file: its last JSON line, or None when there is none.
+
+    Raises OSError when the file cannot be read.
+    """
+    saved = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.startswith("{")]
+    try:
+        reference = json.loads(saved[-1]) if saved else None
+    except ValueError:
+        reference = None
+    return reference if isinstance(reference, dict) else None
+
+
 def main() -> int:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     if root is not None and len(sys.argv) == 4 and sys.argv[2] == "verify":
         try:
-            text = Path(sys.argv[3]).read_text(encoding="utf-8")
+            reference = load_reference(Path(sys.argv[3]))
         except OSError as exc:
             print(f"could not read the reference {sys.argv[3]}: {exc}", file=sys.stderr)
             return 2
-        saved = [ln for ln in text.splitlines() if ln.startswith("{")]
-        try:
-            reference = json.loads(saved[-1]) if saved else None
-        except ValueError:
-            reference = None
-        if not isinstance(reference, dict):
+        if reference is None:
             print(f"the reference {sys.argv[3]} is not this script's `live` output", file=sys.stderr)
             return 2
         status, report = verify_report(root / "data", root, reference)

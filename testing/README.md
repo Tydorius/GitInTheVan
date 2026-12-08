@@ -100,6 +100,41 @@ the database as it is now with the backup, and exits non-zero when a row is
 missing. The update script that runs is the one already on disk, so the
 first update after installing this check is still made by the older script.
 
+### Release helpers, and the rule about them
+
+The hand-run steps of the release procedure (the project rules' standing
+release checklist) are commands
+in `remote/release_steps.py`, not scripts rebuilt for each release: the
+changelog section that becomes a release body, a `data/` snapshot before and
+after a full test run, health and the port holder, the manual database backup,
+the release zipball against its commit, the Windows updater launched detached,
+and every check made after the update. Each is listed with its arguments in the
+module's docstring. **Update them in place; never rebuild one by hand**
+(maintainer directive, 2026-12-08). A throwaway script is an untested one: the
+0.53.2 helpers failed on Python 3.10 the first time they ran.
+
+`remote/mutate.py` serves the testing standard the same way: it breaks one
+line, runs the tests and always puts the file back. Both modules are
+stdlib-only and run on Python 3.10, and `tests/test_remote_helpers.py` holds
+them to that and to every comparison they make.
+
+### The live playtest
+
+`live_playtest.py` is the standing live check, and a check driven by hand
+belongs in it as a scenario, not in a script written for the day. It boots a
+throwaway server on a free port with a temporary database, and runs numbered
+scenarios against it; `--only <n>,<n>` runs some of them.
+
+```
+.venv/Scripts/python.exe testing/live_playtest.py                 # all nine; 1-8 need the model server
+.venv/Scripts/python.exe testing/live_playtest.py --only 9        # context window; no model server needed
+```
+
+Scenario 9 (0.54.0) points its endpoints at an in-process stub that reports
+the model it was asked for, so it compares the injection budget with the model
+actually sent. Run the copy that sits in the tree being tested: the throwaway
+server starts in this file's repository and writes under that tree's `data/`.
+
 ### Jump hosts
 
 Set a jump per target rather than globally — a single `SSH_JUMP` would also
