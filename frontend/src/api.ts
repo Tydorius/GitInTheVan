@@ -429,6 +429,7 @@ export interface EndpointModel {
   name: string
   description?: string
   parameters?: LlmParameter[]
+  context_window?: number
 }
 
 export interface VerificationRule {
@@ -833,7 +834,7 @@ export const api = {
   /** The only call that returns the stored provider key; every reveal is audited server-side. */
   revealEndpointKey: (id: string) =>
     request<{ api_key: string }>(`/api/endpoints/${id}/reveal`, { method: 'POST' }),
-  createEndpoint: (data: { name: string; base_url: string; api_key: string; api_base_path?: string; enabled?: boolean; parameters?: LlmParameter[]; models?: EndpointModel[] }) =>
+  createEndpoint: (data: { name: string; base_url: string; api_key: string; api_base_path?: string; enabled?: boolean; parameters?: LlmParameter[]; models?: EndpointModel[]; context_window?: number }) =>
     request<any>('/api/endpoints', { method: 'POST', body: JSON.stringify(data) }),
   updateEndpoint: (id: string, data: any) =>
     request<any>(`/api/endpoints/${id}`, { method: 'PUT', body: JSON.stringify(data) }),

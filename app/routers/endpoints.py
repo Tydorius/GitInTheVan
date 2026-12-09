@@ -17,11 +17,22 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/endpoints", tags=["endpoints"])
 
+# A context window of 0 means "not set". The ceiling only catches typos: the
+# largest model window is a few million tokens.
+MAX_CONTEXT_WINDOW = 100_000_000
+
+
+def _in_context_window_range(v: int) -> int:
+    if v < 0 or v > MAX_CONTEXT_WINDOW:
+        raise ValueError(f"Context window must be between 0 and {MAX_CONTEXT_WINDOW:,} tokens")
+    return v
+
 
 class EndpointModelInput(BaseModel):
     name: str
     description: str = ""
     parameters: list[ParameterDef] = Field(default_factory=list)
+    context_window: int = 0
 
     @field_validator("name")
     @classmethod
@@ -41,12 +52,18 @@ class EndpointModelInput(BaseModel):
             raise ValueError("Model description exceeds 512 characters")
         return v
 
+    @field_validator("context_window")
+    @classmethod
+    def check_context_window(cls, v: int) -> int:
+        return _in_context_window_range(v)
+
 
 class EndpointModelResponse(BaseModel):
     id: str
     name: str
     description: str
     parameters: list[ParameterDef]
+    context_window: int
 
 
 class EndpointCreate(BaseModel):
@@ -63,11 +80,17 @@ class EndpointCreate(BaseModel):
     custom_tag: str = ""
     parameters: list[ParameterDef] = Field(default_factory=list)
     models: list[EndpointModelInput] = Field(default_factory=list)
+    context_window: int = 0
 
     @field_validator("base_url")
     @classmethod
     def strip_trailing_slash(cls, v: str) -> str:
         return v.rstrip("/") if v else v
+
+    @field_validator("context_window")
+    @classmethod
+    def check_context_window(cls, v: int) -> int:
+        return _in_context_window_range(v)
 
 
 class EndpointUpdate(BaseModel):
@@ -84,11 +107,17 @@ class EndpointUpdate(BaseModel):
     custom_tag: str | None = None
     parameters: list[ParameterDef] | None = None
     models: list[EndpointModelInput] | None = None
+    context_window: int | None = None
 
     @field_validator("base_url")
     @classmethod
     def strip_trailing_slash(cls, v: str | None) -> str | None:
         return v.rstrip("/") if v else v
+
+    @field_validator("context_window")
+    @classmethod
+    def check_context_window(cls, v: int | None) -> int | None:
+        return None if v is None else _in_context_window_range(v)
 
 
 class EndpointResponse(BaseModel):
@@ -107,6 +136,7 @@ class EndpointResponse(BaseModel):
     priority: int
     custom_tag: str
     parameters: list[ParameterDef]
+    context_window: int
     models: list[EndpointModelResponse]
 
 
@@ -129,12 +159,14 @@ def _endpoint_to_response(e: Endpoint) -> EndpointResponse:
         priority=e.priority,
         custom_tag=e.custom_tag,
         parameters=params_to_api(e.parameters_json),
+        context_window=e.context_window or 0,
         models=[
             EndpointModelResponse(
                 id=m.id,
                 name=m.name,
                 description=m.description,
                 parameters=params_to_api(m.parameters_json),
+                context_window=m.context_window or 0,
             )
             for m in e.models
         ],
@@ -166,6 +198,7 @@ def _build_models(endpoint_id: str, models: list[EndpointModelInput]) -> list[En
                 description=m.description,
                 sort_order=i,
                 parameters_json=params_from_api(m.parameters, f"model '{m.name}' parameters"),
+                context_window=m.context_window,
             )
         )
     return rows
@@ -206,6 +239,7 @@ async def create_endpoint(
         priority=req.priority,
         custom_tag=req.custom_tag,
         parameters_json=params_from_api(req.parameters, "endpoint parameters"),
+        context_window=req.context_window,
     )
     db.add(endpoint)
     await db.flush()
@@ -260,6 +294,8 @@ async def update_endpoint(
         endpoint.custom_tag = req.custom_tag
     if req.parameters is not None:
         endpoint.parameters_json = params_from_api(req.parameters, "endpoint parameters")
+    if req.context_window is not None:
+        endpoint.context_window = req.context_window
     if req.models is not None:
         # Assign through the relationship rather than deleting the rows
         # individually: the collection is eagerly loaded here, and a row that is
@@ -327,6 +363,7 @@ async def duplicate_endpoint(
         priority=source.priority,
         custom_tag=source.custom_tag,
         parameters_json=source.parameters_json,
+        context_window=source.context_window,
     )
     db.add(copy)
     await db.flush()
@@ -338,6 +375,7 @@ async def duplicate_endpoint(
                 description=m.description,
                 sort_order=m.sort_order,
                 parameters_json=m.parameters_json,
+                context_window=m.context_window,
             )
         )
     await db.commit()

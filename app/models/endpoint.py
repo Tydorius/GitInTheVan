@@ -38,6 +38,8 @@ class Endpoint(Base):
     parameters_json: Mapped[str] = mapped_column(
         Text, nullable=False, default="[]", server_default="[]"
     )
+    # The context window of this endpoint's models, in tokens; 0 = not set.
+    context_window: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
     )
@@ -79,6 +81,9 @@ class EndpointModel(Base):
     parameters_json: Mapped[str] = mapped_column(
         Text, nullable=False, default="[]", server_default="[]"
     )
+    # This model's context window, in tokens; 0 = the endpoint's, then the
+    # model's name. Serves the same exact-name match as `parameters_json`.
+    context_window: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
     )

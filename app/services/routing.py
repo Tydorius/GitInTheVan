@@ -6,7 +6,7 @@ from sqlalchemy import and_, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.api_key import ApiKey
-from app.models.endpoint import Endpoint
+from app.models.endpoint import Endpoint, EndpointModel
 from app.models.user import User
 from app.models.user_settings import UserSettings
 from app.services.auth import hash_api_key
@@ -42,6 +42,12 @@ class FailoverEndpoint:
     # only known at apply time.
     parameters: list[ParamDef] = field(default_factory=list)
     model_parameters: dict[str, list[ParamDef]] = field(default_factory=dict)
+    # The context window (tokens) the injection budget is sized against: the
+    # endpoint's own, and each curated model's where it carries one. 0 = none.
+    # A map for the same reason as `model_parameters`: what decides is the model
+    # actually sent, which is only known when the budget is computed.
+    context_window: int = 0
+    model_context_windows: dict[str, int] = field(default_factory=dict)
 
     def params_for_model(self, model: str) -> list[ParamDef]:
         """The curated model entry's parameters, or none if it is not listed.
@@ -49,6 +55,10 @@ class FailoverEndpoint:
         Model names are free text everywhere, so an unlisted model is normal
         rather than an error -- it simply contributes no layer."""
         return self.model_parameters.get(model or "", [])
+
+    def window_for_model(self, model: str) -> int:
+        """The curated model entry's context window, or 0 if it is not listed or carries none."""
+        return self.model_context_windows.get(model or "", 0)
 
 
 @dataclass
@@ -145,25 +155,35 @@ def endpoint_parameters(ep: Endpoint) -> list[ParamDef]:
     return parse_params(ep.parameters_json, f"endpoint '{ep.name}'")
 
 
-def model_parameter_map(ep: Endpoint) -> dict[str, list[ParamDef]]:
-    """Every curated model's parameter layer, keyed by model name.
+def _curated_models(ep: Endpoint, what: str) -> list[EndpointModel]:
+    """The endpoint's curated models, or none when the list cannot be read.
 
     `Endpoint.models` is `lazy="selectin"`, so any endpoint that came out of a
     query has it populated. An endpoint that was constructed in Python and
     detached does not, and touching the collection there would raise. This runs
-    on the proxy hot path, so it degrades to "no model layer" with a warning
+    on the proxy hot path, so it degrades to "nothing per-model" with a warning
     rather than turning every request into a 500.
     """
     try:
         if "models" in inspect(ep).unloaded:
-            logger.warning(
-                "Endpoint '%s' has an unloaded model list; per-model parameters skipped", ep.name
-            )
-            return {}
-        return {m.name: parse_params(m.parameters_json, f"model '{m.name}'") for m in ep.models}
+            logger.warning("Endpoint '%s' has an unloaded model list; %s skipped", ep.name, what)
+            return []
+        return list(ep.models)
     except Exception:
-        logger.warning("Could not read model parameters for endpoint '%s'", ep.name, exc_info=True)
-        return {}
+        logger.warning("Could not read the models of endpoint '%s'; %s skipped", ep.name, what, exc_info=True)
+        return []
+
+
+def model_parameter_map(ep: Endpoint) -> dict[str, list[ParamDef]]:
+    """Every curated model's parameter layer, keyed by model name."""
+    return {m.name: parse_params(m.parameters_json, f"model '{m.name}'") for m in _curated_models(ep, "per-model parameters")}
+
+
+def model_context_windows(ep: Endpoint) -> dict[str, int]:
+    """Every curated model that carries a context window, keyed by model name.
+
+    Matched by exact name, like the parameters."""
+    return {m.name: m.context_window for m in _curated_models(ep, "per-model context windows") if m.context_window}
 
 
 def _endpoint_to_candidate(ep: Endpoint, model: str = "") -> FailoverEndpoint:
@@ -179,6 +199,8 @@ def _endpoint_to_candidate(ep: Endpoint, model: str = "") -> FailoverEndpoint:
         priority=ep.priority,
         parameters=endpoint_parameters(ep),
         model_parameters=model_parameter_map(ep),
+        context_window=ep.context_window or 0,
+        model_context_windows=model_context_windows(ep),
     )
 
 

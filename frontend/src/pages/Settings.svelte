@@ -893,7 +893,7 @@
   <div class="form-group">
     <label for="ctx-window">Context Window Override (tokens)</label>
     <input id="ctx-window" type="number" bind:value={contextWindowOverride} min="0" step="1000" style="width: 120px;">
-    <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">Override the model's context window size. 0 = auto-detect from model name.</p>
+    <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">Applies to every request, ahead of each endpoint's Context Window. 0 = use the endpoint's Context Window, then the model's own entry, then its name.</p>
   </div>
   <div class="form-group">
     <label for="default-map">Default Map (applied when no <code>&lt;#map-tag#&gt;</code> is present)</label>

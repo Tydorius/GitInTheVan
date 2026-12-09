@@ -262,7 +262,6 @@ below covers the timeline only.</p>
 <p><img alt="Endpoint Duplicate button" src="media/gitv-endpoints-duplicate.png"></p>
 <p><strong>Duplicate</strong> copies the endpoint — including the stored API key, provider and routing settings, endpoint parameters, and every curated model row with its per-model parameters — into a new endpoint named <code>... (Copy)</code>, then opens it for editing. Nothing is sent to the provider. The copy inherits the source's <strong>Enabled</strong> state (cantrips, lorebooks and maps always duplicate inactive); turn it off if you don't want the variant joining the failover chain yet. Useful for per-use-case variants of one provider: same key and models, different role tag, priority or parameters. Foreign endpoints never duplicate — the route answers 404 outside your own list.</p>
 <h3 id="adding-an-endpoint">Adding an Endpoint</h3>
-<h3 id="adding-an-endpoint_1">Adding an Endpoint</h3>
 <p><img alt="Edit Endpoint, upper half" src="media/gitv-endpoints-edit-endpoint-1-top.png"></p>
 <p><img alt="Edit Endpoint, lower half" src="media/gitv-endpoints-edit-endpoint-2-bottom.png"></p>
 <p>Click <strong>"+ Add Endpoint"</strong> to open the endpoint form:</p>
@@ -274,12 +273,28 @@ below covers the timeline only.</p>
 <li><strong>Content Bypass</strong>: Per-endpoint content bypass encoding (None, Space Separation, Dot Separation, Character Replacement). See <a href="#content-bypass-per-endpoint">Content Bypass</a> below</li>
 <li><strong>Provider</strong>: Selects LiteLLM compatibility for this endpoint (Gemini, OpenAI, Anthropic, OpenRouter, DeepSeek, Ollama, xAI, or OpenAI-compatible). Leave it on <strong>Custom (raw passthrough)</strong> to forward raw HTTP, which is the default and what every pre-LiteLLM endpoint uses. The setting applies to <em>every</em> call this endpoint serves — the main request, a verification judge, a summarizer, a map stage</li>
 <li><strong>Default Model</strong>: Used for connectivity tests and as a fallback when the client does not name a model</li>
-<li><strong>Models</strong>: An optional curated list of the models this endpoint offers. Add them by hand or press <strong>Fetch from provider</strong>. The list feeds the model pickers on Verification, Maps, Memory and Settings, and gives each model somewhere to carry its own parameters. Every model field still accepts a name that is not listed</li>
+<li><strong>Context Window</strong>: The context window of this endpoint's models, in tokens. It sizes the injection budget for cantrips, lorebooks and memory. <code>0</code> leaves it to the model's own entry in <strong>Models</strong>, then to the model's name. See <a href="#context-window">Context Window</a></li>
+<li><strong>Models</strong>: An optional curated list of the models this endpoint offers. Add them by hand or press <strong>Fetch from provider</strong>. The list feeds the model pickers on Verification, Maps, Memory and Settings, and gives each model somewhere to carry its own parameters, and its own context window where it needs one. Every model field still accepts a name that is not listed</li>
 <li><strong>Endpoint Parameters</strong>: Request parameters sent on every call routed through this endpoint. See <a href="#model-parameters">Model Parameters</a></li>
 <li><strong>Role Tag</strong>: Endpoints sharing a tag form a failover chain</li>
 <li><strong>Priority</strong>: Position in that chain — 1 is tried first</li>
 <li><strong>Enabled</strong>: Toggle whether this endpoint is active</li>
 </ul>
+<p><a id="context-window"></a></p>
+<h3 id="context-window">Context Window</h3>
+<p><em>The Edit Endpoint dialog from Default Model down to the first curated model: the endpoint's Context Window, and the model's own. Invented endpoints on a throwaway instance. Captured 2026-12-08.</em></p>
+<p><img alt="Endpoint context window" src="media/gitv-endpoints-context-window.png"></p>
+<p>The injection budget for cantrips, lorebooks and memory is a percentage of the model's context window, so GitInTheVan has to know how large that window is. It takes the first answer from this list:</p>
+<ol>
+<li><strong>Context Window Override</strong> in <a href="#settings">Settings</a>, if you have set one. It applies to every request.</li>
+<li>The model's own entry under <strong>Models</strong> on its endpoint, matched by its exact name. The model is the one the endpoint sends: its <strong>Default Model</strong> when it has one, and otherwise the one the request named.</li>
+<li>The endpoint's <strong>Context Window</strong>.</li>
+<li>The model's name, when GitInTheVan recognises it (GPT-4o, Claude, Gemini, Llama 3 and a few others).</li>
+<li>8,192 tokens, with a warning.</li>
+</ol>
+<p>Set the endpoint's <strong>Context Window</strong> when your provider serves a model whose name is not on that list. Every model behind llama-swap, Ollama or vLLM is one. Without it a 128K model is budgeted as an 8K one: about 819 tokens for everything you inject, and nothing left once the chat passes 8,192 tokens. A model that differs from its endpoint's other models, a long-context variant for instance, carries its own window in its entry.</p>
+<p>When the last line applies, the <strong>Budget Preparation</strong> step in <a href="#debug">Debug</a> says so, and the server log carries a warning on each such request that names the model and the endpoint. The warning stops once a window is set.</p>
+<p>The window is read once per request, before anything is injected, from the endpoint that will take the request. An endpoint that takes over on failover, or a <a href="#maps">map</a> stage that calls a different endpoint, does not re-size it. If one of those runs a much smaller model, set the <strong>Context Window Override</strong> in <a href="#settings">Settings</a> to that smaller window: it applies to the whole request.</p>
 <h3 id="gitinthevan-api-keys">GitInTheVan API Keys</h3>
 <p>Each endpoint card displays its associated <code>gitv_</code> API keys. These are the keys clients (JanitorAI, SillyTavern, etc.) use to connect to GitInTheVan:</p>
 <ul>
@@ -1863,7 +1878,7 @@ exactly what is busting your cache.</p>
 <p>Allocates a percentage of the model's context window for injected content (cantrips, lorebooks, memory). Cantrips can access their allocation via <code>context.budget</code> to dynamically scale their output.</p>
 <ul>
 <li><strong>Injection Budget (%)</strong>: Percentage of the context window reserved for injections (default 10). Set to 0 to disable budgeting entirely.</li>
-<li><strong>Context Window Override</strong>: Manually set the model's context window size in tokens. Set to 0 to auto-detect from the model name (e.g., GPT-4o = 128K, Claude 3.5 = 200K, Gemini 2 = 1M).</li>
+<li><strong>Context Window Override</strong>: Sets the context window for every request, ahead of each endpoint's own. <code>0</code> = use the endpoint's <strong>Context Window</strong>, then the model's own entry, then its name. See <a href="#context-window">Context Window</a></li>
 </ul>
 <p>When enabled, each active cantrip and lorebook receives a proportional share of the budget based on their <strong>Budget Weight</strong> field (found on each cantrip/lorebook edit form). Cantrips can read <code>context.budget.detail_level</code> to choose between full, summary, or bullet-point output. The budget is computed <strong>before</strong> anything is injected, and each lorebook's matched entries stop at its share (later entries stop matching once the share is spent). Only skills and samples attached to the endpoint in use count toward the share split.</p>
 <p><strong>Fixed reservations</strong> sit alongside the weights: any resource with <strong>Reserved Tokens</strong> &gt; 0 (cantrips, lorebooks, skills) receives its exact token share first, and the weighted resources split whatever remains. If total reservations exceed the injection budget, reservations scale down proportionally so shares never exceed the cap — over-reserving is safe. Skill content is always injected in full; a skill's weight or reservation only shapes how the rest of the budget is divided.</p>
@@ -2030,9 +2045,11 @@ Anthropic's <code>thinking</code> configuration.</p>
 </table>
 <h3 id="model-lists">Model lists</h3>
 <p><img alt="Per-model parameters on an endpoint" src="media/gitv-endpoints-models.png"></p>
+<p><em>Two curated models on a throwaway instance, each with its own context window; the second also carries a parameter. Captured 2026-12-08.</em></p>
 <p>Each endpoint can carry a list of the models it offers. On the Endpoints page,
 add them by hand or press <strong>Fetch from provider</strong> to seed the list from the
-endpoint's own model listing, then give each model its own parameters.</p>
+endpoint's own model listing, then give each model its own parameters, and its
+own <a href="#context-window">context window</a> where it needs one.</p>
 <p>The list populates the model dropdowns on Maps, Verification, Memory and
 Settings. It is entirely optional: every model field keeps an escape hatch for
 typing a name that is not listed, and a model you use without listing simply

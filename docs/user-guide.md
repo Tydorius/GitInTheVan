@@ -307,8 +307,6 @@ When editing an endpoint, leaving the key field blank keeps the current key.
 
 ### Adding an Endpoint
 
-### Adding an Endpoint
-
 ![Edit Endpoint, upper half](media/gitv-endpoints-edit-endpoint-1-top.png)
 
 ![Edit Endpoint, lower half](media/gitv-endpoints-edit-endpoint-2-bottom.png)
@@ -322,11 +320,34 @@ Click **"+ Add Endpoint"** to open the endpoint form:
 - **Content Bypass**: Per-endpoint content bypass encoding (None, Space Separation, Dot Separation, Character Replacement). See [Content Bypass](#content-bypass-per-endpoint) below
 - **Provider**: Selects LiteLLM compatibility for this endpoint (Gemini, OpenAI, Anthropic, OpenRouter, DeepSeek, Ollama, xAI, or OpenAI-compatible). Leave it on **Custom (raw passthrough)** to forward raw HTTP, which is the default and what every pre-LiteLLM endpoint uses. The setting applies to *every* call this endpoint serves — the main request, a verification judge, a summarizer, a map stage
 - **Default Model**: Used for connectivity tests and as a fallback when the client does not name a model
-- **Models**: An optional curated list of the models this endpoint offers. Add them by hand or press **Fetch from provider**. The list feeds the model pickers on Verification, Maps, Memory and Settings, and gives each model somewhere to carry its own parameters. Every model field still accepts a name that is not listed
+- **Context Window**: The context window of this endpoint's models, in tokens. It sizes the injection budget for cantrips, lorebooks and memory. `0` leaves it to the model's own entry in **Models**, then to the model's name. See [Context Window](#context-window)
+- **Models**: An optional curated list of the models this endpoint offers. Add them by hand or press **Fetch from provider**. The list feeds the model pickers on Verification, Maps, Memory and Settings, and gives each model somewhere to carry its own parameters, and its own context window where it needs one. Every model field still accepts a name that is not listed
 - **Endpoint Parameters**: Request parameters sent on every call routed through this endpoint. See [Model Parameters](#model-parameters)
 - **Role Tag**: Endpoints sharing a tag form a failover chain
 - **Priority**: Position in that chain — 1 is tried first
 - **Enabled**: Toggle whether this endpoint is active
+
+<a id="context-window"></a>
+
+### Context Window
+
+*The Edit Endpoint dialog from Default Model down to the first curated model: the endpoint's Context Window, and the model's own. Invented endpoints on a throwaway instance. Captured 2026-12-08.*
+
+![Endpoint context window](media/gitv-endpoints-context-window.png)
+
+The injection budget for cantrips, lorebooks and memory is a percentage of the model's context window, so GitInTheVan has to know how large that window is. It takes the first answer from this list:
+
+1. **Context Window Override** in [Settings](#settings), if you have set one. It applies to every request.
+2. The model's own entry under **Models** on its endpoint, matched by its exact name. The model is the one the endpoint sends: its **Default Model** when it has one, and otherwise the one the request named.
+3. The endpoint's **Context Window**.
+4. The model's name, when GitInTheVan recognises it (GPT-4o, Claude, Gemini, Llama 3 and a few others).
+5. 8,192 tokens, with a warning.
+
+Set the endpoint's **Context Window** when your provider serves a model whose name is not on that list. Every model behind llama-swap, Ollama or vLLM is one. Without it a 128K model is budgeted as an 8K one: about 819 tokens for everything you inject, and nothing left once the chat passes 8,192 tokens. A model that differs from its endpoint's other models, a long-context variant for instance, carries its own window in its entry.
+
+When the last line applies, the **Budget Preparation** step in [Debug](#debug) says so, and the server log carries a warning on each such request that names the model and the endpoint. The warning stops once a window is set.
+
+The window is read once per request, before anything is injected, from the endpoint that will take the request. An endpoint that takes over on failover, or a [map](#maps) stage that calls a different endpoint, does not re-size it. If one of those runs a much smaller model, set the **Context Window Override** in [Settings](#settings) to that smaller window: it applies to the whole request.
 
 ### GitInTheVan API Keys
 
@@ -2178,7 +2199,7 @@ Provider is auto-detected from the endpoint URL and model name.
 Allocates a percentage of the model's context window for injected content (cantrips, lorebooks, memory). Cantrips can access their allocation via `context.budget` to dynamically scale their output.
 
 - **Injection Budget (%)**: Percentage of the context window reserved for injections (default 10). Set to 0 to disable budgeting entirely.
-- **Context Window Override**: Manually set the model's context window size in tokens. Set to 0 to auto-detect from the model name (e.g., GPT-4o = 128K, Claude 3.5 = 200K, Gemini 2 = 1M).
+- **Context Window Override**: Sets the context window for every request, ahead of each endpoint's own. `0` = use the endpoint's **Context Window**, then the model's own entry, then its name. See [Context Window](#context-window)
 
 When enabled, each active cantrip and lorebook receives a proportional share of the budget based on their **Budget Weight** field (found on each cantrip/lorebook edit form). Cantrips can read `context.budget.detail_level` to choose between full, summary, or bullet-point output. The budget is computed **before** anything is injected, and each lorebook's matched entries stop at its share (later entries stop matching once the share is spent). Only skills and samples attached to the endpoint in use count toward the share split.
 
@@ -2286,9 +2307,12 @@ Anthropic's `thinking` configuration.
 
 ![Per-model parameters on an endpoint](media/gitv-endpoints-models.png)
 
+*Two curated models on a throwaway instance, each with its own context window; the second also carries a parameter. Captured 2026-12-08.*
+
 Each endpoint can carry a list of the models it offers. On the Endpoints page,
 add them by hand or press **Fetch from provider** to seed the list from the
-endpoint's own model listing, then give each model its own parameters.
+endpoint's own model listing, then give each model its own parameters, and its
+own [context window](#context-window) where it needs one.
 
 The list populates the model dropdowns on Maps, Verification, Memory and
 Settings. It is entirely optional: every model field keeps an escape hatch for

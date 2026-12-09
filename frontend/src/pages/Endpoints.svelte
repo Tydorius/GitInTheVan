@@ -60,7 +60,7 @@
     successTimer = setTimeout(() => { successMsg = '' }, 4000)
   }
 
-  let form: any = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [] }
+  let form: any = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [], context_window: 0 }
   let showApiKey = false
   let copiedKeyId: string | null = null
   let revealedKeys: Record<string, string> = {}
@@ -102,7 +102,7 @@
   // The curated model list is edited as part of the endpoint form and saved
   // with it, matching how maps handle stages.
   function addModel() {
-    form.models = [...form.models, { name: '', description: '', parameters: [] }]
+    form.models = [...form.models, { name: '', description: '', parameters: [], context_window: 0 }]
   }
 
   function removeModel(idx: number) {
@@ -124,7 +124,7 @@
       const existing = new Set(form.models.map((m: any) => m.name))
       const added = (res.models || [])
         .filter((n: string) => !existing.has(n))
-        .map((n: string) => ({ name: n, description: '', parameters: [] }))
+        .map((n: string) => ({ name: n, description: '', parameters: [], context_window: 0 }))
       if (!added.length) {
         probeError = res.models?.length ? 'No new models found.' : 'The endpoint returned no models.'
       }
@@ -147,7 +147,7 @@
   }
 
   function resetForm() {
-    form = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [] }
+    form = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [], context_window: 0 }
     editingId = null
   }
 
@@ -155,9 +155,9 @@
     editingId = ep.id
     // The list no longer carries the key; editing starts blank and a blank
     // field means "keep the current key" (see handleSubmit).
-    form = { name: ep.name, base_url: ep.base_url, api_key: '', api_base_path: ep.api_base_path || '', provider: ep.provider || '', default_model: ep.default_model || '', bypass_method: ep.bypass_method || 'none', enabled: ep.enabled, role_tag: ep.role_tag || 'default', priority: ep.priority || 1, custom_tag: ep.custom_tag || '',
+    form = { name: ep.name, base_url: ep.base_url, api_key: '', api_base_path: ep.api_base_path || '', provider: ep.provider || '', default_model: ep.default_model || '', bypass_method: ep.bypass_method || 'none', enabled: ep.enabled, role_tag: ep.role_tag || 'default', priority: ep.priority || 1, custom_tag: ep.custom_tag || '', context_window: ep.context_window || 0,
       parameters: structuredClone(ep.parameters || []),
-      models: (ep.models || []).map((m: any) => ({ name: m.name, description: m.description || '', parameters: structuredClone(m.parameters || []) })) }
+      models: (ep.models || []).map((m: any) => ({ name: m.name, description: m.description || '', parameters: structuredClone(m.parameters || []), context_window: m.context_window || 0 })) }
     showForm = true
   }
 
@@ -165,12 +165,18 @@
     error = ''
     successMsg = ''
     try {
+      // A cleared number input binds to undefined, which JSON drops. Send the 0,
+      // or an update could not tell a cleared field from a client without the field.
+      const payload = {
+        ...form,
+        context_window: form.context_window || 0,
+        models: form.models.map((m: any) => ({ ...m, context_window: m.context_window || 0 })),
+      }
       if (editingId) {
-        const payload = { ...form }
         if (!payload.api_key) delete payload.api_key
         await api.updateEndpoint(editingId, payload)
       } else {
-        await api.createEndpoint(form)
+        await api.createEndpoint(payload)
       }
       showForm = false
       resetForm()
@@ -447,6 +453,16 @@
             Used when the client doesn't specify a model and for connectivity tests.
           </p>
         </div>
+        <div class="form-group">
+          <label for="ep-ctx">Context Window (tokens) <span style="color: var(--text-dim);">(0 = not set)</span></label>
+          <input id="ep-ctx" type="number" bind:value={form.context_window} min="0" step="1" style="width: 140px;" placeholder="e.g. 32768" />
+          <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">
+            The context window of this endpoint's models. It sizes the injection budget for
+            cantrips, lorebooks and memory; a model listed below can carry its own. At 0 the
+            window is read from the model's name, and falls back to 8,192 with a warning in the
+            server log. The Context Window Override in Settings still wins.
+          </p>
+        </div>
 
         <div class="form-group">
           <div class="param-head">
@@ -462,7 +478,8 @@
           </div>
           <p style="color: var(--text-dim); font-size: 11px; margin: 0 0 8px 0;">
             Naming models here populates the model pickers everywhere else and gives
-            each one its own parameters. Optional — every model field still accepts
+            each one its own parameters, and its own context window where it needs one.
+            Optional — every model field still accepts
             a name that is not listed.
             {#if !editingId} Save the endpoint first to fetch models from the provider.{/if}
           </p>
@@ -484,6 +501,13 @@
                 <div style="flex: 0 0 auto; align-self: flex-end;">
                   <button type="button" class="danger" onclick={() => removeModel(midx)}>Remove</button>
                 </div>
+              </div>
+              <div class="form-row" style="margin-top: 10px; align-items: flex-end;">
+                <div style="flex: 0 0 140px;">
+                  <label for="ep-m-ctx-{midx}">Context window (tokens)</label>
+                  <input id="ep-m-ctx-{midx}" type="number" bind:value={m.context_window} min="0" step="1" placeholder="endpoint's" />
+                </div>
+                <span style="color: var(--text-dim); font-size: 11px; padding-bottom: 11px;">0 = the endpoint's window, else the model's name.</span>
               </div>
               <div style="margin-top: 10px;">
                 <ParameterEditor

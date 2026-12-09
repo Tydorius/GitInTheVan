@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
 
@@ -9,6 +9,9 @@ from app.database import async_session
 from app.models.cantrip import Cantrip
 from app.models.lorebook import Lorebook
 from app.models.user_settings import UserSettings
+
+if TYPE_CHECKING:
+    from app.services.routing import FailoverEndpoint
 
 logger = logging.getLogger(__name__)
 
@@ -45,19 +48,16 @@ async def load_budget_config(user_id: str) -> tuple[float, int]:
         return us.context_budget_percent, us.context_window_override
 
 
-def estimate_context_window(
-    body_json: dict[str, Any], context_window_override: int
-) -> int:
-    """Estimate the model's context window size.
+# The window used when nothing else says: not the user, not the endpoint, not a
+# curated model, not the model's name. Small on purpose -- too high and a
+# provider rejects the request -- and never silent: at this size lore is starved,
+# so every request that lands here is logged (`prepare_budget`).
+DEFAULT_CONTEXT_WINDOW = 8192
 
-    If the user has set an override, use that. Otherwise, try to infer
-    from the model name. Falls back to 8192 (a conservative default).
-    """
-    if context_window_override > 0:
-        return context_window_override
 
-    model = body_json.get("model", "")
-    model_lower = model.lower()
+def window_from_name(model: str) -> int | None:
+    """The context window a model's name implies, or None when it implies nothing."""
+    model_lower = (model or "").lower()
 
     if "gpt-4o" in model_lower or "gpt-4.1" in model_lower:
         return 128000
@@ -84,7 +84,60 @@ def estimate_context_window(
     if "qwen" in model_lower:
         return 32768
 
-    return 8192
+    return None
+
+
+def context_window_and_source(
+    body_json: dict[str, Any],
+    context_window_override: int,
+    endpoint_window: int = 0,
+    model_windows: dict[str, int] | None = None,
+    model: str | None = None,
+) -> tuple[int, str]:
+    """The context window for this request, and the rule that supplied it.
+
+    First match wins. The user's override outranks everything; then the curated
+    model's own window, matched by exact name; then the endpoint's; then the
+    model's name; then the default. The last is the only source that is a guess.
+
+    `model` is the name that will be sent, for a caller that knows it; the
+    body's own is read otherwise. An endpoint's default model replaces what
+    the client asked for at forward time, and the budget has to follow what
+    is sent rather than what was asked for.
+    """
+    if context_window_override > 0:
+        return context_window_override, "override"
+    model = (body_json.get("model") or "") if model is None else model
+    window = (model_windows or {}).get(model, 0)
+    if window > 0:
+        return window, "model"
+    if endpoint_window > 0:
+        return endpoint_window, "endpoint"
+    named = window_from_name(model)
+    if named is not None:
+        return named, "name"
+    return DEFAULT_CONTEXT_WINDOW, "fallback"
+
+
+def estimate_context_window(
+    body_json: dict[str, Any],
+    context_window_override: int,
+    *,
+    endpoint_window: int = 0,
+    model_windows: dict[str, int] | None = None,
+) -> int:
+    """The context window for this request. `context_window_and_source` also says which rule supplied it."""
+    return context_window_and_source(body_json, context_window_override, endpoint_window, model_windows)[0]
+
+
+def _fallback_warning(model: str, endpoint_name: str) -> str:
+    """Why this request is budgeted for the default window, and what to set instead."""
+    where = f"endpoint '{endpoint_name}'" if endpoint_name else "the endpoint"
+    return (
+        f"Context window for model '{model or '(none)'}' is unknown: {where} sets none and the name is "
+        f"not recognised. Budgeting for {DEFAULT_CONTEXT_WINDOW} tokens. Set Context Window on the "
+        "endpoint, or on this model's entry in its list."
+    )
 
 
 def compute_budget(
@@ -343,8 +396,14 @@ async def prepare_budget(
     user_id: str,
     tags: list | None = None,
     endpoint_id: str = "",
+    candidate: FailoverEndpoint | None = None,
 ) -> dict[str, Any] | None:
     """Full budget preparation: load settings, compute, allocate.
+
+    `candidate` is the routing endpoint's chain entry. It carries the
+    endpoint's context window and its curated models', read while the routing
+    session was open, so the lookup costs no query of its own. Without one the
+    window comes from the user's override, the model's name, or the default.
 
     Returns the budget allocations dict (also stored on body_json),
     or None if budgeting is disabled (percent <= 0).
@@ -353,10 +412,28 @@ async def prepare_budget(
     if budget_percent <= 0:
         return None
 
-    context_window = estimate_context_window(body_json, window_override)
+    # The model that will be sent. An endpoint's default model takes the place
+    # of whatever the client asked for (`forward_llm_chain`), so it is the one
+    # to match: the client's name would size the budget for a model that
+    # never runs.
+    sent_model = candidate.model if candidate and candidate.model else body_json.get("model") or ""
+    context_window, source = context_window_and_source(
+        body_json,
+        window_override,
+        candidate.context_window if candidate else 0,
+        candidate.model_context_windows if candidate else None,
+        model=sent_model,
+    )
     compute_budget(body_json, user_id, budget_percent, context_window)
 
     budget_info = body_json.get("_gitv_budget", {})
+    # Which rule supplied the window, for the Debug timeline's Budget step.
+    budget_info["window_source"] = source
+    if source == "fallback":
+        budget_info["window_warning"] = _fallback_warning(
+            sent_model, candidate.endpoint_name if candidate else ""
+        )
+        logger.warning("%s", budget_info["window_warning"])
     injection_budget = budget_info.get("injection_budget", 0)
     if injection_budget <= 0:
         return None
@@ -372,9 +449,9 @@ async def prepare_budget(
     body_json["_gitv_budget_allocations"] = allocations
 
     logger.info(
-        "Context budget: window=%d, injection=%d tokens, "
+        "Context budget: window=%d (%s), injection=%d tokens, "
         "%d cantrips + %d lorebooks + %d skills allocated",
-        context_window, injection_budget,
+        context_window, source, injection_budget,
         len(cantrip_info), len(lorebook_info), len(skill_info),
     )
 

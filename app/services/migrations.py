@@ -1653,6 +1653,17 @@ MIGRATIONS: list[tuple[str, str | dict[str, str]]] = [
             "mysql": "ALTER TABLE user_settings ADD COLUMN request_strip_patterns TEXT;",
         },
     ),
+    (
+        "076_context_window_per_endpoint",
+        # 0.54.0: a context window on the endpoint and on each curated model, in
+        # tokens. 0 = not set, so every existing row keeps today's behaviour
+        # (the model's name, then 8,192). One form serves all three dialects,
+        # as in 074: an integer with a default and NOT NULL.
+        """
+        ALTER TABLE endpoints ADD COLUMN context_window INTEGER DEFAULT 0 NOT NULL;
+        ALTER TABLE endpoint_models ADD COLUMN context_window INTEGER DEFAULT 0 NOT NULL;
+        """,
+    ),
 ]
 
 

@@ -687,13 +687,18 @@ async def _forward_request_impl(
         # it. Now current_tokens measures the raw client prompt, and each
         # book's share caps its own entry matching below.
         from app.services.budget import prepare_budget
+        # The routing endpoint is the first candidate in the chain; its context
+        # window and its curated models' decide the budget (0.54.0).
         await prepare_budget(
-            body_json, user_id, tags, endpoint_id=body_json.get("_gitv_endpoint_id", "")
+            body_json, user_id, tags, endpoint_id=body_json.get("_gitv_endpoint_id", ""),
+            candidate=next(iter(body_json.get("_gitv_failover_chain") or []), None),
         )
         if debug_on:
+            _budget = body_json.get("_gitv_budget", {})
             debug_capture(body_json, "budget_preparation", "Budget Preparation",
-                detail="Context budget allocated",
-                metadata={"budget": body_json.get("_gitv_budget", {})})
+                detail="Context budget allocated"
+                       + (f" -- {_budget['window_warning']}" if _budget.get("window_warning") else ""),
+                metadata={"budget": _budget})
 
         if manual_order_plan is not None:
             if debug_on:

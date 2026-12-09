@@ -2,6 +2,45 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.54.0]
+
+Context window release. The injection budget for cantrips, lorebooks and memory is a share of the model's context window, and GitInTheVan could only read that window from the model's name. A name it did not recognise — every model behind llama-swap, Ollama or vLLM — was budgeted as an 8K model: about 819 tokens for everything you inject, and nothing said so.
+
+### Added
+
+- **Context Window on each endpoint, and on each model in its list** (Endpoints → Edit):
+  - The endpoint's **Context Window (tokens)** is the window of the models it serves. A model in the endpoint's **Models** list can carry its own **Context window** when it differs from the rest, a long-context variant for instance. Both take `0` as "not set".
+  - **Where the window comes from.** The first line that applies wins:
+    1. The **Context Window Override** in Settings. Unchanged: it still applies to every request.
+    2. The model's own entry.
+    3. The endpoint's **Context Window**.
+    4. The model's name, as before.
+    5. 8,192 tokens.
+  - **The model is the one actually sent.** An endpoint's **Default Model** takes the place of whatever the client asked for, so on an endpoint that has one it is that model's entry that counts.
+  - The window is read once per request, before anything is injected, from the endpoint that takes the request. An endpoint that takes over on failover, or a map stage that calls a different endpoint, does not re-size it. If one of those runs a much smaller model, the override in Settings is the control that covers the whole request.
+  - **Duplicate** copies both windows. The Assistant's `update_endpoint` tool can set them.
+- **The 8,192 fallback is no longer silent.** Every request that lands on it writes a warning to the server log, naming the model and the endpoint and what to set, and the **Budget Preparation** step in Debug carries the same line. The Debug capture also records which of the five sources supplied the window (`window_source`). Requests that were budgeted at 8,192 before are budgeted exactly the same now; what is new is that it is said, once per request, until a window is entered.
+- **User guide**: a Context Window section, a window on each model in the Model lists section, and two new screenshots.
+
+### Changed
+
+- **Endpoint dialog**: each model's **Context window** sits on its own line under the model's name and description, with a one-line note on what `0` means.
+
+### Fixed
+
+- The user guide printed the *Adding an Endpoint* heading twice.
+
+### Database
+
+- Migration `076` adds `context_window` to `endpoints` and to `endpoint_models`. Existing rows read `0`, so an upgraded install behaves as before until a window is entered. Runs automatically at startup.
+
+### Test harness
+
+- The helpers the release procedure had been rebuilding by hand each time are in the repository: `testing/remote/release_steps.py` (release notes and the changelog check, the `data/` before-and-after snapshot, the port-holder check, the manual backup, the release zip against the released commit, the live-install tree against main, and the updater's command line), with its tests in `tests/test_remote_helpers.py`. The harness's upgrade step builds that command line through the same function.
+- `testing/remote/mutate.py` runs a mutation: breaks one line, runs the tests, puts the line back, and reports the verdict and which tests noticed.
+- `testing/live_playtest.py` gained a ninth scenario — the context-window check, with the budget compared against the model actually sent — and `--only <n>` to run a subset. Scenario 9 needs no model server.
+- `testing/README.md` states the rule for these helpers: they are updated in place, never rebuilt as throwaways.
+
 ## [0.53.2] - 2026-12-08
 
 Bug-fix release for two reports from the field. Every stored timestamp was shown as though it were UTC unless the wrong timezone was selected, and the Storage page's row actions could not be reached when a stored value was long.

@@ -488,6 +488,10 @@ _TOOL_LIST: list[Tool] = [
             "update": (
                 "Changes an existing endpoint's settings. Only the fields you send "
                 "are changed.\n"
+                "context_window (tokens, 0 = unset) is what the injection budget is "
+                "sized against; a curated model in `models` can carry its own, "
+                "matched by its exact name. Set it when the model's name is not one "
+                "GitV recognises and lore is being cut for lack of room.\n"
                 "api_key is stripped before the call: the assistant cannot set "
                 "provider credentials.\n"
                 "Call list_endpoints first to get the id and to see current values."
