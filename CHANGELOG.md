@@ -38,6 +38,7 @@ Context window release. The injection budget for cantrips, lorebooks and memory 
 
 - The helpers the release procedure had been rebuilding by hand each time are in the repository: `testing/remote/release_steps.py` (release notes and the changelog check, the `data/` before-and-after snapshot, the port-holder check, the manual backup, the release zip against the released commit, the live-install tree against main, and the updater's command line), with its tests in `tests/test_remote_helpers.py`. The harness's upgrade step builds that command line through the same function.
 - `testing/remote/mutate.py` runs a mutation: breaks one line, runs the tests, puts the line back, and reports the verdict and which tests noticed.
+- The test suite no longer writes its install-health probe into the checkout's `data/backups/`, so the `data/` check comes out clean after a full run.
 - `testing/live_playtest.py` gained a ninth scenario — the context-window check, with the budget compared against the model actually sent — and `--only <n>` to run a subset. Scenario 9 needs no model server.
 - `testing/README.md` states the rule for these helpers: they are updated in place, never rebuilt as throwaways.
 

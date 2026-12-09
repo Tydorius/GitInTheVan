@@ -1,10 +1,21 @@
 import sqlite3
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from app.config import settings as app_settings
 from app.services import backup as backup_service
+
+
+def test_the_default_backup_folder_is_not_the_checkout_s():
+    """The assistant's install-health check probes the backup folder with a
+    2-byte file. Left on its default, that lands in the checkout's own
+    data/backups on every full test run; an autouse fixture in conftest.py
+    points it at tmp_path instead."""
+    checkout_data = Path(__file__).resolve().parent.parent / "data"
+
+    assert not backup_service._DEFAULT_BACKUP_DIR.resolve().is_relative_to(checkout_data.resolve())
 
 
 @pytest.fixture

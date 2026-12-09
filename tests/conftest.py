@@ -135,6 +135,21 @@ def reset_cert_ip_check():
     reset_cert_ip_check_state()
 
 
+@pytest.fixture(autouse=True)
+def keep_backup_dir_out_of_data(tmp_path, monkeypatch):
+    """The default backup folder is a private one for every test.
+
+    `backup._DEFAULT_BACKUP_DIR` is derived from the module's own location, so
+    a test that reaches the backup folder without patching `_backup_dir`
+    writes into the checkout's own `data/backups`. One does: the assistant's
+    install-health check probes the folder with a 2-byte file, and it moved
+    the folder's modification time on every full run.
+    """
+    from app.services import backup
+
+    monkeypatch.setattr(backup, "_DEFAULT_BACKUP_DIR", tmp_path / "backups")
+
+
 @pytest.fixture
 async def client():
     transport = ASGITransport(app=app)
