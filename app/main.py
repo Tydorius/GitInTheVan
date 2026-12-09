@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -277,11 +279,37 @@ if _docs_dir.exists():
 app.include_router(proxy_router)
 
 
+def _is_process_running(pid: int) -> bool:
+    """Whether `pid` names a process that is still running.
+
+    Windows keeps a process's object alive while anything still holds a
+    handle to it, so `OpenProcess` succeeds for a process that has exited.
+    The object is signalled once the process has ended; that, not the
+    handle, is what decides.
+    """
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        synchronize = 0x00100000
+        handle = kernel32.OpenProcess(synchronize, False, pid)
+        if not handle:
+            return False
+        try:
+            # 0 is WAIT_OBJECT_0: the process has ended.
+            return kernel32.WaitForSingleObject(handle, 0) != 0
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
 if __name__ == "__main__":
     import atexit
-    import os
     import signal
-    import sys
 
     import uvicorn
 
@@ -293,23 +321,6 @@ if __name__ == "__main__":
     # Single-instance lock via PID file
     _pid_file = Path(__file__).resolve().parent.parent / "data" / "gitv.pid"
     _pid_file.parent.mkdir(parents=True, exist_ok=True)
-
-    def _is_process_running(pid: int) -> bool:
-        if sys.platform == "win32":
-            import ctypes
-            kernel32 = ctypes.windll.kernel32
-            synchronize = 0x00100000
-            handle = kernel32.OpenProcess(synchronize, False, pid)
-            if handle:
-                kernel32.CloseHandle(handle)
-                return True
-            return False
-        else:
-            try:
-                os.kill(pid, 0)
-                return True
-            except (ProcessLookupError, PermissionError):
-                return False
 
     if _pid_file.exists():
         try:

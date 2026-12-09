@@ -28,6 +28,7 @@ Context window release. The injection budget for cantrips, lorebooks and memory 
 
 ### Fixed
 
+- **The server starts again after an abnormal exit on Windows.** `python -m app.main` refuses to run while the number in `data/gitv.pid` belongs to a running process. A server that was killed leaves the file behind, and Windows keeps answering for that process while anything still holds a handle to it, so the next start was refused with "GitInTheVan is already running" — for a server that was not running. A process that has ended is now recognised as ended. The update scripts were not affected: they remove the file themselves.
 - The user guide printed the *Adding an Endpoint* heading twice.
 
 ### Database
