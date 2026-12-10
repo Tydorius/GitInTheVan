@@ -2,7 +2,7 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
-## [0.54.0]
+## [0.54.0] - 2026-12-10
 
 Context window release. The injection budget for cantrips, lorebooks and memory is a share of the model's context window, and GitInTheVan could only read that window from the model's name. A name it did not recognise — every model behind llama-swap, Ollama or vLLM — was budgeted as an 8K model: about 819 tokens for everything you inject, and nothing said so.
 
