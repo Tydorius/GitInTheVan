@@ -99,13 +99,27 @@ class TestNotesVerdict:
             ({"tagName": "v0.53.9"}, "v0.54.0"),
             ({}, "v0.53.9"),
             ({"body": "## [0.54.0] - 2026-12-09\n\n### Added\n- Context window per endpoint, edited."}, "v0.54.0"),
+            ({"body": "## [0.54.0] - 2026-12-09\r\n\r\n### Added\r\n- Context window per endpoint, edited.\r\n"}, "v0.54.0"),
         ],
-        ids=["draft", "prerelease", "another tag", "not the latest", "edited body"],
+        ids=["draft", "prerelease", "another tag", "not the latest", "edited body", "edited body with CRLF"],
     )
     def test_any_other_state_fails_and_names_which(self, steps, override, latest):
         ok, lines = steps.notes_verdict(self._release(**override), latest, "v0.54.0", self.SECTION)
         assert not ok
         assert [line for line in lines if line.startswith("FAIL")], "a failed check must be named"
+
+    def test_a_body_published_with_crlf_is_its_section_and_is_said_to_carry_them(self, steps):
+        """0.54.0's body on GitHub. `notes` wrote the platform's own line
+        endings until its first live use, and GitHub keeps the ones a body was
+        published with."""
+        ok, lines = steps.notes_verdict(
+            self._release(body=self.SECTION.replace("\n", "\r\n") + "\r\n"), "v0.54.0", "v0.54.0", self.SECTION
+        )
+
+        assert ok and not [line for line in lines if line.startswith("FAIL")]
+        assert [line for line in lines if line.startswith("note")] == [
+            "note: the body carries CR line endings; its text is the section's"
+        ]
 
 
 class TestDataFolder:
@@ -458,6 +472,24 @@ class TestCommandLine:
         assert parser.parse_args(["run-updater", "r", "8000"]).timeout == 1800
         assert parser.parse_args(["after-update", "r", "8000", "ref.json", "abc123"]).timeout == 300.0
         assert parser.parse_args(["server", "r", "8000", "--timeout", "3"]).timeout == 3.0
+
+    def test_notes_saved_with_a_redirect_has_lf_line_endings(self, tmp_path):
+        """As the docstring shows it used: `notes 0.53.2 > notes.md`. On the
+        first live use, publishing 0.54.0, the saved file had CRLF, the
+        release body kept them, and `notes-verify` failed on this command's
+        own output. A function called under pytest writes no line ending, so
+        the command runs as a real process here."""
+        changelog = tmp_path / "CHANGELOG.md"
+        changelog.write_text(CHANGELOG, encoding="utf-8")
+        saved = tmp_path / "notes.md"
+
+        with saved.open("wb") as out:
+            subprocess.run(
+                [sys.executable, str(STEPS_PATH), "notes", "0.53.2", "--changelog", str(changelog)],
+                stdout=out, check=True,
+            )
+
+        assert saved.read_bytes() == ("\n".join(SECTION_0532) + "\n").encode("utf-8")
 
     def test_health_twice_finds_a_plain_http_server_and_reports_its_base_url(self, steps, health_server):
         assert steps.health_twice(health_server, timeout=5.0) == f"http://127.0.0.1:{health_server}"

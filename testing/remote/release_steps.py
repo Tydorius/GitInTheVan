@@ -103,16 +103,31 @@ def changelog_section(text: str, version: str) -> str:
     return "\n".join(lines[start:end]).rstrip()
 
 
+def _lf(text: str) -> str:
+    """The text with every line ending as LF."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def notes_verdict(release: dict, latest_tag: str, tag: str, section: str) -> tuple[bool, list[str]]:
-    """The published release against the changelog section it should carry."""
+    """The published release against the changelog section it should carry.
+
+    Line endings are set aside: GitHub keeps the ones a body was published
+    with, and `notes` wrote the platform's own until its first live use, so
+    0.54.0's body is its section with CRLF. A body that carries them is said
+    to, after the checks.
+    """
+    body = release.get("body") or ""
     checks = [
         (f"tag is {tag}", release.get("tagName") == tag),
         ("not a draft", release.get("isDraft") is False),
         ("not a prerelease", release.get("isPrerelease") is False),
         (f"marked Latest (latest is {latest_tag})", latest_tag == tag),
-        ("body is the changelog section", (release.get("body") or "").strip() == section.strip()),
+        ("body is the changelog section", _lf(body).strip() == _lf(section).strip()),
     ]
-    return all(ok for _, ok in checks), [f"{'ok  ' if ok else 'FAIL'}: {label}" for label, ok in checks]
+    lines = [f"{'ok  ' if ok else 'FAIL'}: {label}" for label, ok in checks]
+    if "\r" in body and checks[-1][1]:
+        lines.append("note: the body carries CR line endings; its text is the section's")
+    return all(ok for _, ok in checks), lines
 
 
 def repo_slug(remote: str) -> str:
@@ -587,7 +602,12 @@ def after_update(root: Path, port: int, reference_path: Path, commit: str, timeo
 
 
 def cmd_notes(args: argparse.Namespace) -> int:
-    print(changelog_section(Path(args.changelog).read_text(encoding="utf-8"), args.version))
+    section = changelog_section(Path(args.changelog).read_text(encoding="utf-8"), args.version)
+    # Bytes, with LF. `print` writes the platform's own line ending: saved
+    # with `>` on Windows, its output carried CRLF into the release body on
+    # the first live use (0.54.0), and `notes-verify` failed on that body.
+    sys.stdout.buffer.write((section + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
     return 0
 
 

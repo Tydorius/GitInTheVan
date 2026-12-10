@@ -124,6 +124,16 @@ means the `-k` matched nothing, and a test can pass because it never runs the
 line broken (Passenger has its own walk, not the shared `side_call`). What is
 left after that is a missing test.
 
+A fault found on the helpers' first live use (2026-12-10, publishing 0.54.0):
+`notes` wrote the platform's own line endings, so a file saved with `>` on
+Windows carried CRLF into the release body, and `notes-verify` reported that
+body as not the changelog section — the text was identical. `notes` writes LF
+on every platform now, and `notes-verify` sets line endings aside and says
+when a body carries CR, so 0.54.0's body verifies as it was published. Its
+test runs the command as a real process with its output redirected to a file,
+the way the docstring shows it: a function called under pytest writes no line
+ending, and could not see the fault.
+
 ### The live playtest
 
 `live_playtest.py` is the standing live check, and a check driven by hand
