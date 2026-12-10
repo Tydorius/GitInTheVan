@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
 from app.services.llm_params import RESERVED_NAMES, ParamDef, apply_to_body, resolve
-from app.services.routing import FailoverEndpoint
+from app.services.routing import FailoverEndpoint, requested_model
 
 logger = logging.getLogger(__name__)
 
@@ -360,12 +360,14 @@ def _record_call(
     messages: Any = None,
     stage_index: int | None = None,
     rule_id: str | None = None,
+    model: str = "",
 ) -> None:
     """Record one upstream attempt on the debug trace.
 
     Called for failures as well as successes: a run whose first endpoint 502'd
     and whose second answered took the sum of both latencies, and a comparison
     that only showed the winner would mis-attribute the wall-clock time.
+    `model` is the model this attempt asked for, when the caller knows it.
     """
     from app.services.debug_metrics import PURPOSE_MAIN, record_llm_call
 
@@ -380,7 +382,7 @@ def _record_call(
         endpoint_id=candidate.endpoint_id,
         endpoint_name=candidate.endpoint_name,
         provider=candidate.provider,
-        model_requested=candidate.model or body_json.get("model", ""),
+        model_requested=model or candidate.model or body_json.get("model", ""),
         failover_attempt=attempt,
         error=error,
         rule_id=rule_id,
@@ -414,6 +416,10 @@ async def forward_llm_chain(
     headers, fresh per-candidate ``llm_params.resolve()``, ``_do_forward``
     (raw httpx vs LiteLLM), per-attempt ``started = time.monotonic()``, and
     ``record_llm_call()`` on both success and exception.
+
+    It carries a client's own request, so the model that request named is the
+    model sent. A candidate's ``model`` is its endpoint's Default Model and is
+    sent only when the request names none.
     """
     if not chain:
         return (
@@ -426,6 +432,8 @@ async def forward_llm_chain(
     effective_timeout = timeout or httpx.Timeout(settings.request_timeout, connect=10.0)
     forward_fn = _resolve_proxy_override("_do_forward", _do_forward)
     failover_notes: list[str] = []
+    # What the request named, before any Default Model filled the body in.
+    named = requested_model(body_json)
 
     for idx, candidate in enumerate(chain):
         upstream_url = _build_upstream_url(candidate.base_url, path, candidate.api_base_path)
@@ -444,7 +452,7 @@ async def forward_llm_chain(
         else:
             trial_headers = auth_headers(candidate.api_key)
 
-        effective_model = candidate.model or body_json.get("model", "")
+        effective_model = named or candidate.model
 
         # Candidates may carry different endpoint- and model-level parameters, so
         # the first candidate's resolved set is not reusable. Re-resolve against
@@ -468,7 +476,12 @@ async def forward_llm_chain(
 
         if body_bytes is not None:
             forward_body = body_bytes
-            needs_rebuild = (candidate.model and body_json.get("model") != candidate.model) or (
+            # Only a request that names no model has a Default Model written
+            # into its body.
+            swap_model = bool(
+                not named and candidate.model and body_json.get("model") != candidate.model
+            )
+            needs_rebuild = swap_model or (
                 idx > 0 and candidate_params != body_json.get("_gitv_llm_params", {})
             )
             if needs_rebuild:
@@ -477,7 +490,7 @@ async def forward_llm_chain(
                     for prev_key in body_json.get("_gitv_llm_params", {}):
                         if prev_key not in candidate_params:
                             trial_body.pop(prev_key, None)
-                if candidate.model:
+                if swap_model:
                     trial_body["model"] = candidate.model
                 trial_body = apply_to_body(trial_body, candidate_params)
                 forward_body = json.dumps(
@@ -517,6 +530,7 @@ async def forward_llm_chain(
                 body_json, candidate, idx, started,
                 status_code=0, response_data=None, error=str(exc)[:500],
                 purpose=purpose, stage_index=stage_index, rule_id=rule_id,
+                model=effective_model,
             )
             failover_notes.append(
                 f"'{candidate.endpoint_name}' failed with an exception: "
@@ -532,6 +546,7 @@ async def forward_llm_chain(
             body_json, candidate, idx, started,
             status_code=status_code, response_data=response_data, error=reason[:500],
             purpose=purpose, stage_index=stage_index, rule_id=rule_id,
+            model=effective_model,
         )
 
         if status_code == 200:

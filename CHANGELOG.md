@@ -16,7 +16,7 @@ Context window release. The injection budget for cantrips, lorebooks and memory 
     3. The endpoint's **Context Window**.
     4. The model's name, as before.
     5. 8,192 tokens.
-  - **The model is the one actually sent.** An endpoint's **Default Model** takes the place of whatever the client asked for, so on an endpoint that has one it is that model's entry that counts.
+  - **The model is the one actually sent**: the one the request names, or the endpoint's **Default Model** when it names none.
   - The window is read once per request, before anything is injected, from the endpoint that takes the request. An endpoint that takes over on failover, or a map stage that calls a different endpoint, does not re-size it. If one of those runs a much smaller model, the override in Settings is the control that covers the whole request.
   - **Duplicate** copies both windows. The Assistant's `update_endpoint` tool can set them.
 - **The 8,192 fallback is no longer silent.** Every request that lands on it writes a warning to the server log, naming the model and the endpoint and what to set, and the **Budget Preparation** step in Debug carries the same line. The Debug capture also records which of the five sources supplied the window (`window_source`). Requests that were budgeted at 8,192 before are budgeted exactly the same now; what is new is that it is said, once per request, until a window is entered.
@@ -28,6 +28,7 @@ Context window release. The injection budget for cantrips, lorebooks and memory 
 
 ### Fixed
 
+- **Default Model is the fallback it was documented to be.** An endpoint with a **Default Model** sent that model on every request and dropped the model the client asked for. The endpoint dialog, the user guide and the README all said it is used "when the client does not specify a model". The model the client names is now sent as named. The Default Model is used only when the request names none, and then each endpoint in a failover chain still uses its own. **If you relied on the old behaviour** — picking one model in your client and counting on GitV to send the endpoint's Default Model instead — set the client's model to the one you want sent. The context window and the model's own parameters follow the model that is sent, on the main request and in map stages.
 - **The server starts again after an abnormal exit on Windows.** `python -m app.main` refuses to run while the number in `data/gitv.pid` belongs to a running process. A server that was killed leaves the file behind, and Windows keeps answering for that process while anything still holds a handle to it, so the next start was refused with "GitInTheVan is already running" — for a server that was not running. A process that has ended is now recognised as ended. The update scripts were not affected: they remove the file themselves.
 - The user guide printed the *Adding an Endpoint* heading twice.
 

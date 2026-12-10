@@ -245,13 +245,14 @@ class TestProxyBudget:
         stage = await self._budget_stage(admin_client, monkeypatch, LOCAL_MODEL, window=65536)
         assert (stage["metadata"]["budget"]["context_window"], stage["metadata"]["budget"]["window_source"]) == (7000, "override")
 
-    async def test_an_endpoint_s_default_model_decides_the_window_because_it_is_what_is_sent(
+    async def test_the_model_the_request_named_is_sent_and_sizes_the_window(
         self, admin_client, monkeypatch, httpx_mock
     ):
-        """An endpoint's Default Model takes the place of whatever the client asked
-        for on the wire. A request for a 128K model that an endpoint sends to its
-        32K default must be budgeted for 32K. The upstream call runs here against
-        a mocked transport, so that premise is asserted rather than assumed."""
+        """An endpoint's Default Model is a fallback. A request that names a
+        128K model is sent to that model on an endpoint whose Default Model is
+        a 32K one, and is budgeted for 128K; a request that names none gets
+        the Default Model and its 32K. The upstream call runs here against a
+        mocked transport, so the model on the wire is asserted, not assumed."""
         client, _, _ = admin_client
         uid = (await client.get("/api/auth/me")).json()["id"]
         await _set_settings(uid, debug_mode=True)
@@ -266,24 +267,43 @@ class TestProxyBudget:
             return response_data
 
         monkeypatch.setattr("app.services.proxy.finalize_response", fake_finalize)
-        httpx_mock.add_response(
-            url=f"{LOCAL_URL}/v1/chat/completions",
-            json={"id": "chatcmpl-cw", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
-        )
-        await _forward_request_impl(_request(
-            {"model": LOCAL_MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": False}, key
-        ))
+        for _ in range(2):
+            httpx_mock.add_response(
+                url=f"{LOCAL_URL}/v1/chat/completions",
+                json={"id": "chatcmpl-cw", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]},
+            )
 
-        sent = json.loads(httpx_mock.get_requests()[-1].content)
-        assert sent["model"] == "deckard"
-        budget = next(stage for stage in stages if stage["name"] == "budget_preparation")["metadata"]["budget"]
-        assert (budget["context_window"], budget["window_source"]) == (32000, "model")
+        async def sent_model_and_budget(body: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            stages.clear()
+            await _forward_request_impl(_request({**body, "messages": [{"role": "user", "content": "hi"}], "stream": False}, key))
+            sent = json.loads(httpx_mock.get_requests()[-1].content)
+            budget = next(stage for stage in stages if stage["name"] == "budget_preparation")["metadata"]["budget"]
+            return sent["model"], budget
+
+        sent_model, budget = await sent_model_and_budget({"model": LOCAL_MODEL})
+        assert sent_model == LOCAL_MODEL
+        assert (budget["context_window"], budget["window_source"]) == (131072, "model")
         assert "window_warning" not in budget
 
+        sent_model, budget = await sent_model_and_budget({})
+        assert sent_model == "deckard"
+        assert (budget["context_window"], budget["window_source"]) == (32000, "model")
+
     async def test_the_fallback_warning_names_the_model_that_will_be_sent(self, admin_client, monkeypatch, caplog):
-        """The warning says which model to give a window; that is the one sent, not the one asked for."""
+        """The warning says which model to give a window; that is the one sent."""
         with caplog.at_level(logging.WARNING, logger="app.services.budget"):
             stage = await self._budget_stage(admin_client, monkeypatch, LOCAL_MODEL, default_model="deckard")
+
+        budget = stage["metadata"]["budget"]
+        assert (budget["context_window"], budget["window_source"]) == (8192, "fallback")
+        assert f"'{LOCAL_MODEL}'" in budget["window_warning"]
+        assert "deckard" not in budget["window_warning"]
+
+    async def test_the_fallback_warning_names_the_default_model_when_the_request_names_none(
+        self, admin_client, monkeypatch, caplog
+    ):
+        with caplog.at_level(logging.WARNING, logger="app.services.budget"):
+            stage = await self._budget_stage(admin_client, monkeypatch, "", default_model="deckard")
 
         budget = stage["metadata"]["budget"]
         assert (budget["context_window"], budget["window_source"]) == (8192, "fallback")

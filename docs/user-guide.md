@@ -319,7 +319,7 @@ Click **"+ Add Endpoint"** to open the endpoint form:
 - **API Base Path**: Most providers use `/v1` (leave blank). OpenWebUI and some others use `/api`. Auto-filled if you pasted a full URL above
 - **Content Bypass**: Per-endpoint content bypass encoding (None, Space Separation, Dot Separation, Character Replacement). See [Content Bypass](#content-bypass-per-endpoint) below
 - **Provider**: Selects LiteLLM compatibility for this endpoint (Gemini, OpenAI, Anthropic, OpenRouter, DeepSeek, Ollama, xAI, or OpenAI-compatible). Leave it on **Custom (raw passthrough)** to forward raw HTTP, which is the default and what every pre-LiteLLM endpoint uses. The setting applies to *every* call this endpoint serves — the main request, a verification judge, a summarizer, a map stage
-- **Default Model**: Used for connectivity tests and as a fallback when the client does not name a model
+- **Default Model**: Used for connectivity tests and as a fallback when the client does not name a model. A model the client names is sent as named
 - **Context Window**: The context window of this endpoint's models, in tokens. It sizes the injection budget for cantrips, lorebooks and memory. `0` leaves it to the model's own entry in **Models**, then to the model's name. See [Context Window](#context-window)
 - **Models**: An optional curated list of the models this endpoint offers. Add them by hand or press **Fetch from provider**. The list feeds the model pickers on Verification, Maps, Memory and Settings, and gives each model somewhere to carry its own parameters, and its own context window where it needs one. Every model field still accepts a name that is not listed
 - **Endpoint Parameters**: Request parameters sent on every call routed through this endpoint. See [Model Parameters](#model-parameters)
@@ -338,7 +338,7 @@ Click **"+ Add Endpoint"** to open the endpoint form:
 The injection budget for cantrips, lorebooks and memory is a percentage of the model's context window, so GitInTheVan has to know how large that window is. It takes the first answer from this list:
 
 1. **Context Window Override** in [Settings](#settings), if you have set one. It applies to every request.
-2. The model's own entry under **Models** on its endpoint, matched by its exact name. The model is the one the endpoint sends: its **Default Model** when it has one, and otherwise the one the request named.
+2. The model's own entry under **Models** on its endpoint, matched by its exact name. The model is the one the request named, or the endpoint's **Default Model** when the request names none.
 3. The endpoint's **Context Window**.
 4. The model's name, when GitInTheVan recognises it (GPT-4o, Claude, Gemini, Llama 3 and a few others).
 5. 8,192 tokens, with a warning.

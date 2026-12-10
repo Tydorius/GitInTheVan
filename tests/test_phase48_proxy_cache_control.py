@@ -278,8 +278,11 @@ async def test_forward_llm_chain_stamps_only_eligible_failover_candidate(monkeyp
         {"role": "user", "content": "Turn 2"},
     ]
     hash_anchor = copy.deepcopy(original_msgs)
+    # A request that names no model: each candidate sends its endpoint's
+    # Default Model, so the backup's differs from the primary's.
     body_json: dict[str, Any] = {
-        "model": "gpt-4o",
+        "model": "",
+        "_gitv_client_model": "",
         "messages": copy.deepcopy(original_msgs),
         "_gitv_messages_for_hash": hash_anchor,
         "_gitv_auto_cache_control": True,

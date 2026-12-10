@@ -15,7 +15,7 @@ from app.models.endpoint import Endpoint
 from app.models.map import Map, MapStage
 from app.services.budget import estimate_tokens
 from app.services.llm_params import apply_to_body, parse_params, resolve
-from app.services.routing import endpoint_parameters, model_parameter_map
+from app.services.routing import endpoint_parameters, model_parameter_map, requested_model
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +193,20 @@ async def stage_parameters(
     )
     resolved = resolve(layers)
     return dict(resolved.values), dict(resolved.sources)
+
+
+def stage_sent_model(stage_model: str, body_json: dict[str, Any], endpoints: list[Endpoint]) -> str:
+    """The model a stage's curated entry is looked up by.
+
+    The stage's own model wins, then the one the request named -- the rule the
+    forward path follows, so a request's model is not displaced by the
+    endpoint's Default Model -- then that Default Model, which is what a
+    request that names none is meant to get.
+    """
+    named = requested_model(body_json)
+    if stage_model or named:
+        return stage_model or named
+    return endpoints[0].default_model if endpoints else ""
 
 
 async def _resolve_stage_endpoint(
@@ -1142,7 +1156,7 @@ async def run_map_pipeline(
             # previous stage's.
             stage_params, stage_param_sources = await stage_parameters(
                 db, stage, endpoints[0] if endpoints else None,
-                model or (endpoints[0].default_model if endpoints else ""), user_id,
+                stage_sent_model(model, body_json, endpoints), user_id,
             )
 
         # Read-only request facts for this stage's cantrips (Maps QoL item 5):

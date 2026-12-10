@@ -68,14 +68,17 @@ class TestForwardLlmChain:
             parameters=[ParamDef(name="top_k", type="integer", value=40)],
             model_parameters={},
         )
+        # A request that names no model: each candidate sends its endpoint's
+        # Default Model.
         body_json = {
-            "model": "model-0",
+            "model": "",
+            "_gitv_client_model": "",
             "messages": [{"role": "user", "content": "hi"}],
             "_gitv_user_llm_params": {"top_p": 0.9},
             "_gitv_llm_params": {"top_p": 0.9, "temperature": 0.2},
         }
         body_bytes = json.dumps({
-            "model": "model-0",
+            "model": "",
             "messages": body_json["messages"],
             "temperature": 0.2,
             "top_p": 0.9,
@@ -134,8 +137,10 @@ class TestForwardLlmChain:
         assert recorded[0]["status_code"] == 0
         assert "boom" in recorded[0]["error"]
         assert recorded[0]["failover_attempt"] == 0
+        assert recorded[0]["model_requested"] == "model-0"
         assert recorded[1]["status_code"] == 200
         assert recorded[1]["failover_attempt"] == 1
+        assert recorded[1]["model_requested"] == "model-1"
 
     @pytest.mark.asyncio
     async def test_empty_chain_returns_503(self):

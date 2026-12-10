@@ -1,6 +1,7 @@
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import and_, inspect, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,9 +38,8 @@ class FailoverEndpoint:
     # rather than the first one's.
     #
     # The model layer is a map rather than a resolved list because the model
-    # actually sent is not always `self.model` -- when an endpoint has no
-    # default_model the client's choice is what goes on the wire, and that is
-    # only known at apply time.
+    # actually sent is not always `self.model` -- the model the request named
+    # is sent when it names one, and that is only known at apply time.
     parameters: list[ParamDef] = field(default_factory=list)
     model_parameters: dict[str, list[ParamDef]] = field(default_factory=dict)
     # The context window (tokens) the injection budget is sized against: the
@@ -59,6 +59,18 @@ class FailoverEndpoint:
     def window_for_model(self, model: str) -> int:
         """The curated model entry's context window, or 0 if it is not listed or carries none."""
         return self.model_context_windows.get(model or "", 0)
+
+
+def requested_model(body_json: dict[str, Any]) -> str:
+    """The model a request named, or "" when it named none.
+
+    Read from the key the proxy sets when the request arrives, before any
+    Default Model can fill the body in. A body without that key -- one built
+    by a test, or by a caller that never went through the proxy -- is read as
+    naming its own model.
+    """
+    named = body_json.get("_gitv_client_model")
+    return named if named is not None else body_json.get("model") or ""
 
 
 @dataclass
@@ -261,7 +273,7 @@ async def resolve_routing(bearer_token: str, db: AsyncSession) -> RoutingResult 
     user_settings = settings_result.scalar_one_or_none()
 
     endpoint = None
-    model_override: str | None = None
+    default_model: str | None = None
 
     if user_settings and user_settings.default_endpoint_id:
         ep_result = await db.execute(
@@ -272,7 +284,9 @@ async def resolve_routing(bearer_token: str, db: AsyncSession) -> RoutingResult 
             )
         )
         endpoint = ep_result.scalar_one_or_none()
-        model_override = (endpoint.default_model if endpoint else None) or None
+        # A Default Model fills a request in when it names none; the forward
+        # path sends what the request named otherwise.
+        default_model = (endpoint.default_model if endpoint else None) or None
 
     if endpoint is None:
         endpoint = await _resolve_default_endpoint(db, user.id)
@@ -282,7 +296,7 @@ async def resolve_routing(bearer_token: str, db: AsyncSession) -> RoutingResult 
         return None
 
     chain = await _build_failover_chain(db, endpoint, user.id)
-    effective_model = model_override or ""
+    effective_model = default_model or ""
 
     logger.info(
         "Routing resolved: user=%s endpoint=%s (%s) chain=%d",

@@ -272,7 +272,7 @@ below covers the timeline only.</p>
 <li><strong>API Base Path</strong>: Most providers use <code>/v1</code> (leave blank). OpenWebUI and some others use <code>/api</code>. Auto-filled if you pasted a full URL above</li>
 <li><strong>Content Bypass</strong>: Per-endpoint content bypass encoding (None, Space Separation, Dot Separation, Character Replacement). See <a href="#content-bypass-per-endpoint">Content Bypass</a> below</li>
 <li><strong>Provider</strong>: Selects LiteLLM compatibility for this endpoint (Gemini, OpenAI, Anthropic, OpenRouter, DeepSeek, Ollama, xAI, or OpenAI-compatible). Leave it on <strong>Custom (raw passthrough)</strong> to forward raw HTTP, which is the default and what every pre-LiteLLM endpoint uses. The setting applies to <em>every</em> call this endpoint serves — the main request, a verification judge, a summarizer, a map stage</li>
-<li><strong>Default Model</strong>: Used for connectivity tests and as a fallback when the client does not name a model</li>
+<li><strong>Default Model</strong>: Used for connectivity tests and as a fallback when the client does not name a model. A model the client names is sent as named</li>
 <li><strong>Context Window</strong>: The context window of this endpoint's models, in tokens. It sizes the injection budget for cantrips, lorebooks and memory. <code>0</code> leaves it to the model's own entry in <strong>Models</strong>, then to the model's name. See <a href="#context-window">Context Window</a></li>
 <li><strong>Models</strong>: An optional curated list of the models this endpoint offers. Add them by hand or press <strong>Fetch from provider</strong>. The list feeds the model pickers on Verification, Maps, Memory and Settings, and gives each model somewhere to carry its own parameters, and its own context window where it needs one. Every model field still accepts a name that is not listed</li>
 <li><strong>Endpoint Parameters</strong>: Request parameters sent on every call routed through this endpoint. See <a href="#model-parameters">Model Parameters</a></li>
@@ -287,7 +287,7 @@ below covers the timeline only.</p>
 <p>The injection budget for cantrips, lorebooks and memory is a percentage of the model's context window, so GitInTheVan has to know how large that window is. It takes the first answer from this list:</p>
 <ol>
 <li><strong>Context Window Override</strong> in <a href="#settings">Settings</a>, if you have set one. It applies to every request.</li>
-<li>The model's own entry under <strong>Models</strong> on its endpoint, matched by its exact name. The model is the one the endpoint sends: its <strong>Default Model</strong> when it has one, and otherwise the one the request named.</li>
+<li>The model's own entry under <strong>Models</strong> on its endpoint, matched by its exact name. The model is the one the request named, or the endpoint's <strong>Default Model</strong> when the request names none.</li>
 <li>The endpoint's <strong>Context Window</strong>.</li>
 <li>The model's name, when GitInTheVan recognises it (GPT-4o, Claude, Gemini, Llama 3 and a few others).</li>
 <li>8,192 tokens, with a warning.</li>

@@ -9,6 +9,7 @@ from app.database import async_session
 from app.models.cantrip import Cantrip
 from app.models.lorebook import Lorebook
 from app.models.user_settings import UserSettings
+from app.services.routing import requested_model
 
 if TYPE_CHECKING:
     from app.services.routing import FailoverEndpoint
@@ -412,11 +413,9 @@ async def prepare_budget(
     if budget_percent <= 0:
         return None
 
-    # The model that will be sent. An endpoint's default model takes the place
-    # of whatever the client asked for (`forward_llm_chain`), so it is the one
-    # to match: the client's name would size the budget for a model that
-    # never runs.
-    sent_model = candidate.model if candidate and candidate.model else body_json.get("model") or ""
+    # The model that will be sent: the one the request named, or the routing
+    # endpoint's Default Model when it names none (`forward_llm_chain`).
+    sent_model = requested_model(body_json) or (candidate.model if candidate else "") or ""
     context_window, source = context_window_and_source(
         body_json,
         window_override,

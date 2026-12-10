@@ -898,9 +898,9 @@ class PlaytestRunner:
     def scenario_9_context_window_per_endpoint_and_model(self) -> list[str]:
         """0.54.0. The injection budget takes the first of: the user's override,
         the model's own entry, the endpoint's window, the model's name, 8,192 with
-        a warning. It follows the model actually sent, and an endpoint's Default
-        Model takes the place of whatever the client asked for. Needs no model
-        server: every endpoint here points at the recording stub."""
+        a warning. It follows the model actually sent: the one the request
+        names, or the endpoint's Default Model when it names none. Needs no
+        model server: every endpoint here points at the recording stub."""
         self._cleanup_resources()
         upstream = _RecordingUpstream()
         endpoint_ids: list[str] = []
@@ -933,6 +933,17 @@ class PlaytestRunner:
             info = stage["metadata"]["budget"]
             return info["context_window"], info["window_source"], list(upstream.models), stage["detail"]
 
+        def budget_naming_none(key: str) -> tuple[int, str, list[str]]:
+            """The same three, for a request that carries no model at all."""
+            upstream.models.clear()
+            r = self.client.post("/v1/chat/completions", json={
+                "messages": [{"role": "user", "content": "hello"}], "temperature": 0.2, "max_tokens": 16, "stream": False,
+            }, headers=self.proxy_headers("playtest-9", {"Authorization": f"Bearer {key}"}))
+            assert r.status_code == 200, f"HTTP {r.status_code} for a request naming no model"
+            stage = next(s for s in self._latest_debug_stages() if s["name"] == "budget_preparation")
+            info = stage["metadata"]["budget"]
+            return info["context_window"], info["window_source"], list(upstream.models)
+
         try:
             # The override outranks everything this scenario is about.
             assert self.api("PUT", "/api/settings", json={"context_window_override": 0}).status_code == 200
@@ -944,10 +955,11 @@ class PlaytestRunner:
             ])
             by_endpoint = endpoint("WindowedEndpoint", context_window=65536)
 
-            # The endpoint's Default Model is what is sent, whatever the client asked for.
+            # The model the request names is the one sent, Default Model or not.
             window, source, sent, detail = budget(with_default, "wide")
-            assert (window, source, sent) == (32000, "model", ["deckard"]), (window, source, sent)
-            window, source, sent, _ = budget(with_default, "deckard")
+            assert (window, source, sent) == (131072, "model", ["wide"]), (window, source, sent)
+            # A request that names none gets the Default Model.
+            window, source, sent = budget_naming_none(with_default)
             assert (window, source, sent) == (32000, "model", ["deckard"]), (window, source, sent)
             # No Default Model: the client's model picks its own entry, streaming included.
             window, source, sent, _ = budget(per_model, "beta")
@@ -966,7 +978,8 @@ class PlaytestRunner:
             window, source, _, _ = budget(by_endpoint, "gamma")
             assert (window, source) == (7000, "override"), (window, source)
             return [
-                f"Default Model 'deckard' sent in place of 'wide': budget {32000} (model entry); stage line: {detail!r}",
+                f"Request for 'wide' sent as 'wide' though the Default Model is 'deckard': budget {131072} (model entry); "
+                f"stage line: {detail!r}",
                 f"Per-model entries: beta {40000}, alpha {stream_window} streaming ({stream_source}); wire {stream_sent}",
                 f"Endpoint window: {endpoint_window} ({endpoint_source}); wire {endpoint_sent}",
                 f"Fallback: 8192 with warning: {fallback_detail[:110]!r}",
@@ -992,7 +1005,7 @@ class PlaytestRunner:
             ("6. 2-Stage Map + Final-Output Verification + Post-Navigator Tags", self.scenario_6_map_postnav_and_final_verification),
             ("7. Tag Groups (Colliding Prefix + activate_members) + Manual Pipeline Order", self.scenario_7_tag_groups_and_manual_pipeline_order),
             ("8. Live MUD Spatial World Engine (Base + Coordinate Delta Overlay)", self.scenario_8_live_mud_world_engine),
-            ("9. Context Window (endpoint, model entry, Default Model, fallback warning)", self.scenario_9_context_window_per_endpoint_and_model),
+            ("9. Context Window (endpoint, model entry, Default Model as fallback, fallback warning)", self.scenario_9_context_window_per_endpoint_and_model),
         ]
         if only:
             scenarios = [s for s in scenarios if int(s[0].split(".")[0]) in only]

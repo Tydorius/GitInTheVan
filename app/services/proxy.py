@@ -268,6 +268,10 @@ async def _forward_request_impl(
         except Exception:
             pass
 
+    # What the request named, kept before a Default Model fills the body in:
+    # the forward path sends the first and uses the second only when the
+    # request names none.
+    body_json["_gitv_client_model"] = body_json.get("model") or ""
     model = body_json.get("model")
     if not model and endpoint_model:
         body_json["model"] = endpoint_model
