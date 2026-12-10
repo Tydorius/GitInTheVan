@@ -372,7 +372,7 @@ async def maybe_summarize(
             user_settings, endpoint = await load_summarization_config(db, user_id)
             memory_rule = await resolve_memory_rule(db, user_id, tags)
 
-        if not user_settings or not endpoint:
+        if not user_settings:
             return body_json
 
         if memory_rule and not memory_rule.summarization_enabled:
@@ -427,6 +427,20 @@ async def maybe_summarize(
                 len(to_compress),
             )
         else:
+            if endpoint is None:
+                # A summary is due, summarization is on, and nothing is picked
+                # to make it. The player is told, as for a call that failed on
+                # every attempt, and the conversation goes on as it is.
+                from app.services.upstream import _note_did_not_run
+
+                _note_did_not_run(
+                    body_json, "The summary",
+                    "the endpoint picked for it is missing or disabled"
+                    if user_settings.summarization_endpoint_id
+                    else "no endpoint is picked for it",
+                    "The conversation went on without a new summary.",
+                )
+                return body_json
             body_json.pop("_gitv_summarizer_degraded", None)
             body_json.pop("_gitv_summarizer_empty_delta", None)
             messages_for_llm = to_compress

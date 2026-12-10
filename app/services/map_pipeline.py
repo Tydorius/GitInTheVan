@@ -596,6 +596,24 @@ def _stage_verification_error_note(stage_name: str, detail: str) -> str:
     )
 
 
+def _stage_check_did_not_run(
+    stage: MapStage, body_json: dict[str, Any] | None, detail: str, reason: str
+) -> tuple[bool, str, bool]:
+    """A stage's check that could not even start.
+
+    The stage is approved so the pipeline keeps moving and marked errored, as
+    for a judge that failed on every attempt, and the reply says so: nothing
+    attempted it, so there is no attempt to name, only `reason`.
+    """
+    from app.services.upstream import _note_did_not_run
+
+    _note_did_not_run(
+        body_json, f"The check of stage '{stage.name}'", reason,
+        "The stage's output was kept unchecked.",
+    )
+    return True, _stage_verification_error_note(stage.name, detail), True
+
+
 async def _verify_stage(
     content: str,
     stage: MapStage,
@@ -614,7 +632,7 @@ async def _verify_stage(
 
     if not chain:
         logger.warning("Map stage '%s': verification enabled but no endpoint", stage.name)
-        return True, _stage_verification_error_note(stage.name, "no configured endpoint"), True
+        return _stage_check_did_not_run(stage, body_json, "no configured endpoint", "no endpoint is set for it")
 
     from app.services.debug_metrics import PURPOSE_VERIFICATION
     from app.services.metrics import set_metrics_retry
@@ -705,7 +723,7 @@ async def _verify_stage(
 
         except Exception:
             logger.exception("Map stage '%s' verification failed", stage.name)
-            return True, _stage_verification_error_note(stage.name, "an exception"), True
+            return _stage_check_did_not_run(stage, body_json, "an exception", "an exception interrupted it")
 
     return True, "", False
 
@@ -956,7 +974,7 @@ async def _run_final_map_verification(
             user_verification_layer,
             rule_endpoints,
             rule_chains,
-        ) = await prepare_verification_run(db, user_id, tags)
+        ) = await prepare_verification_run(db, user_id, tags, body_json=body_json)
 
     has_regex_rules = any((getattr(r, "regex_pattern", "") or "").strip() for r in rules)
     if not rules or (not v_endpoint and not rule_chains and not has_regex_rules):

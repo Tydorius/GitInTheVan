@@ -41,7 +41,8 @@ body { font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-se
 except the Metrics page, which dates from <strong>2026-11-18 against 0.31.0</strong>, the
 cantrip auto-install admin toggle and the Assistant pane's cantrip drafts
 list, which date from <strong>2026-11-18 against 0.32.0</strong>, the Chat Lexicon
-settings card, which dates from <strong>2026-12-10 against 0.55.0</strong>, the Maps
+settings card and the Assistant pane's conversation view, which date from
+<strong>2026-12-10 against 0.55.0</strong>, the Maps
 stage-editor options, which date from <strong>2026-11-18 against 0.33.0</strong>, and the
 lorebook Positions editor, which dates from <strong>2026-11-18 against 0.35.0</strong>.
 A few images of individual dialogs and panels still date from <strong>2026-07-08,
@@ -358,6 +359,30 @@ naming what failed and what happens instead:</p>
 <pre><code>[OOC: GitV: The 'No purple prose' check failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key). The reply was not checked.]
 [OOC: GitV: The summary failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key). The conversation went on without a new summary.]
 </code></pre>
+<p><strong>A step with no endpoint set at all says so too.</strong> Nothing was attempted
+there, so nothing could fail, and these used to leave no trace:</p>
+<ul>
+<li><strong>Verification is on and no rule has an endpoint.</strong> This looked exactly
+  like verification being off: you had turned it on, and no reply was ever
+  checked. <code>[OOC: GitV: Verification did not run: it is on, but no endpoint is
+  set for any of its rules. No rule checked the reply.]</code> The same note says
+  <code>the endpoint picked for it is missing or disabled</code> when the judge you
+  picked has since been turned off or deleted.</li>
+<li><strong>One rule has no endpoint, beside rules that do check.</strong> <code>… The 'Length'
+  check did not run: no endpoint is set for it. The reply was not checked.]</code></li>
+<li><strong>A map stage's check has no endpoint.</strong> <code>… The check of stage 'Plan' did
+  not run: no endpoint is set for it. The stage's output was kept unchecked.]</code></li>
+<li><strong>A summary is due while summarization is on and no endpoint is picked</strong>
+  (or the one picked is turned off or deleted). <code>… The summary did not run:
+  no endpoint is picked for it. The conversation went on without a new
+  summary.]</code> Nothing is said while no summary is due, or when summarization
+  is off.</li>
+<li>A Passenger call, a scenario rule's summary and a lexicon compile say the
+  same when no endpoint is enabled at all.</li>
+</ul>
+<p>None of this changes what the request does; each goes on as it did. A rule
+that checks by its <a href="#verification">Regex Pre-Check</a> alone needs no endpoint
+and says nothing, and so does a reply carrying <code>&lt;VERIFY:off&gt;</code>.</p>
 <p>Three things are as they were:</p>
 <ul>
 <li>A <strong>verification judge</strong> that cannot run does not block the reply. The
@@ -825,13 +850,14 @@ function); purely synchronous scripts are unaffected.</p>
 <p><em>The Settings → Passenger card, captured 2026-11-18.</em></p>
 <p>How calls behave:</p>
 <ul>
-<li><strong>Every failure resolves to <code>null</code></strong> — Passenger off, no matching endpoint,
+<li><strong>Every failure resolves to <code>null</code></strong> — Passenger off, no enabled endpoint,
   all endpoints failing, over the per-request cap, oversized payloads, a
   timeout, or empty model output. The request always forwards; nothing is
   injected or stripped when a call fails. When every attempt of a call has
-  failed, the reply carries a note saying so. Check
-  <code>context.passenger.enabled</code> before calling if you want your own fallback
-  text.</li>
+  failed, the reply carries a note saying so. So does a call that could not
+  start because no endpoint is enabled for it (see
+  <a href="#on-failure">On Failure</a>). Check <code>context.passenger.enabled</code> before calling
+  if you want your own fallback text.</li>
 <li><strong>One budget per request</strong>, shared by every cantrip at every position
   (including each map stage). The cap is the lower of the admin's
   <em>Max Passenger Calls Per Request</em> (Admin → Global Caps, default 3) and
@@ -1337,6 +1363,13 @@ was not checked.]</code></p>
 rule's own override) is reachable, and that its <strong>Provider</strong> setting matches the
 API it actually speaks. A <strong>Regex Pre-Check</strong> is not held up by any of this: it
 runs before the endpoint is consulted.</p>
+<p>A rule can also have nothing set to run it. With verification on and no
+endpoint for any rule — none picked on <strong>Verification -&gt; Settings</strong>, none on
+the rule — no reply is checked, and until 0.55.0 that looked the same as
+verification being off. The reply now says so: <code>[OOC: GitV: Verification did
+not run: it is on, but no endpoint is set for any of its rules. No rule
+checked the reply.]</code> A rule with a <strong>Regex Pre-Check</strong> and no endpoint runs on
+the regex alone and says nothing.</p>
 <hr>
 <p><a id="memories"></a></p>
 <h2 id="12-memories">12. Memories</h2>
@@ -1845,6 +1878,7 @@ editable at runtime from the Storage page.</p>
 </ul>
 <p>When summarization triggers, older dialogue is removed from the request and replaced with a single <code>[CONVERSATION SUMMARY]</code> system block. The most recent messages are always forwarded verbatim. Summaries are cached per conversation — rerolls and forks reuse the cached summary without re-calling the LLM.</p>
 <p>Compaction is incremental: when the history covered by the existing summary has not changed, the summarizer is sent only the newly aged messages plus that summary, instead of the whole history again. If earlier history has diverged (an edited or trimmed turn), the summary is rebuilt in full. A summarizer call that fails keeps the previous summary and leaves the stored one untouched, so the next turn retries rather than trusting a half-built summary, and the reply carries a note saying the summary did not run. The summarizer's endpoint follows its own <a href="#on-failure">On Failure</a> settings. When an incremental pass fails, only the messages the existing summary already covers are folded under it; the newer messages that pass was meant to summarize stay in the prompt word for word instead of being hidden under a summary that never saw them.</p>
+<p>With summarization on and no endpoint picked — or the one picked turned off or deleted — there is nothing to send a summary to. Once a summary is due, the reply says so, and the conversation goes on uncompressed: <code>[OOC: GitV: The summary did not run: no endpoint is picked for it. The conversation went on without a new summary.]</code> Nothing is said while no summary is due.</p>
 <p><a id="conversation-matching"></a></p>
 <h3 id="conversation-matching-request-strip-rules">Conversation Matching (Request Strip Rules)</h3>
 <p>Some platforms append per-request notes to the text of your messages. JanitorAI's
@@ -2123,7 +2157,7 @@ way to answer "why did this call get <code>temperature: 0.1</code>?".</p>
 <hr>
 <p><a id="assistant"></a></p>
 <h2 id="20-assistant">20. Assistant</h2>
-<p><em>Screenshots of the pane's conversation view are still pending (2026-09-02); the drafts list
+<p><em>The pane's conversation view was captured 2026-12-10 against 0.55.0; the drafts list
 below was captured 2026-11-18.</em></p>
 <p>The Assistant Pane is a persistent panel on the right edge of the management UI where one of
 your own configured endpoints acts as an assistant for GitInTheVan itself. It can read and
@@ -2152,6 +2186,10 @@ reported the same way — said when a later attempt answered it, and named when 
 <p>Those two are notices, not errors: they sit in the conversation where they happened, and the
 reply that follows one is the reply it announces. An error that ended the turn keeps its place
 in the red line above the conversation.</p>
+<p><img alt="Assistant pane with a fallback notice" src="media/gitv-assistant-fallback.png"></p>
+<p><em>A fallback notice in the conversation: the first endpoint failed, the backup answered, the
+tool call ran, and the reply names the cantrip it found. Invented data on a throwaway
+instance, captured 2026-12-10 against 0.55.0.</em></p>
 <h3 id="permission-modes">Permission modes</h3>
 <p>Tools are grouped by the UI page they act on (Cantrips, Lorebooks, Verification, Settings, and
 so on), and every group and tool has one of four modes on the <strong>Assistant Security</strong> page:</p>

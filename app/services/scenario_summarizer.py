@@ -129,6 +129,14 @@ async def _call_summarization_llm(
 
     if routing is None:
         logger.warning("Scenario summarization: no endpoint or model configured for rule %s", rule.name)
+        from app.services.upstream import _note_did_not_run
+
+        # Nothing was attempted, so there is no attempt to name; the player is
+        # told all the same, as for a call that failed on every attempt.
+        _note_did_not_run(
+            body_json, f"The '{rule.name}' scenario summary", "no endpoint is set for it",
+            "The scenario was sent as it was.",
+        )
         return None
     chain, named, user_layer = routing
 

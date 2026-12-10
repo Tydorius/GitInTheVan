@@ -1230,12 +1230,18 @@ async def _forward_request_impl(
 
     if stream and user_id:
         from app.services.verification import is_verification_enabled
-        try:
-            verification_on = await is_verification_enabled(user_id, body_json.get("_gitv_tags"))
-        except Exception:
-            verification_on = False
-
         cmd_overrides = body_json.get("_gitv_command_overrides", {})
+        verification_on = False
+        # A reply the player turned verification off for is not checked by
+        # request, so that is nothing to report: the override is read first.
+        if cmd_overrides.get("verify") is not False:
+            try:
+                verification_on = await is_verification_enabled(
+                    user_id, body_json.get("_gitv_tags"), body_json=body_json
+                )
+            except Exception:
+                verification_on = False
+
         if cmd_overrides.get("verify") is False:
             verification_on = False
         elif cmd_overrides.get("verify") is True:

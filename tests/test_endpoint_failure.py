@@ -38,17 +38,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models.cantrip import Cantrip
 from app.models.endpoint import Endpoint
+from app.models.map import MapStage
 from app.models.scenario_rule import ScenarioRule
 from app.services.assistant.llm import call_chat, resolve_assistant_route
-from app.services.lexicon import _side_llm_call, load_lexicon_endpoints
-from app.services.map_pipeline import _stage_verification_chain
+from app.services.lexicon import _side_llm_call, load_lexicon_endpoints, run_lexicon_compile
+from app.services.map_pipeline import _stage_verification_chain, _verify_stage
 from app.services.routing import Attempt, FailoverEndpoint, attempts_for
 from app.services.scenario_summarizer import _call_summarization_llm
 from app.services.summarization import summarize_messages
 from tests.conftest import TestSessionLocal
 from tests.test_assistant_loop import _calls, _first, _frames, _names, _text
 from tests.test_failover import TestAForeignFailoverEndpoint as _SecondUserTests
-from tests.test_failover import _anchors, _Upstream
+from tests.test_failover import _anchors, _sse_text, _Upstream
 from tests.test_phase17 import _handler, _make_endpoint, _me, _stage_names, _traced_body
 from tests.test_phase29 import LEXICON_PROFILE, _lexicon_books
 
@@ -1200,6 +1201,397 @@ class TestALexiconCompile:
             "Nothing was written for 'Ironhold'.]"
         )
         assert await _lexicon_books(await _me(client)) == []
+
+
+# ============================================================================
+# A step with no endpoint at all
+# ============================================================================
+
+
+class TestAStepWithNoEndpoint:
+    """Nothing was attempted, so there is no attempt to name.
+
+    Until 0.55.0 each of these steps left nothing in the reply: a rule passed
+    every reply unchecked, a summary never arrived, and the player could not
+    tell either from a step that ran. Each says so now, in the same shape as a
+    call that failed -- what did not run, why, and what happens instead -- and
+    each still degrades exactly as it did.
+    """
+
+    async def _verification_with_no_judge(self, client) -> dict:
+        """Verification on, one rule, and no endpoint anywhere for it."""
+        driver = await _endpoint(client, "Main", "driver")
+        put = await client.put("/api/settings", json={"default_endpoint_id": driver["id"]})
+        assert put.status_code == 200, put.text
+        rule = await client.post("/api/verification/rules", json={
+            "name": "Char Check", "prompt": "Response must stay in character.",
+        })
+        assert rule.status_code == 201, rule.text
+        put = await client.put("/api/verification/settings", json={"verification_enabled": True})
+        assert put.status_code == 200, put.text
+        return rule.json()
+
+    async def test_verification_on_with_no_endpoint_for_any_rule_says_so(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """Before, this read as verification off. The user had turned it on,
+        and nothing ever said that no reply was being checked."""
+        client, _, api_key = admin_client
+        await self._verification_with_no_judge(client)
+        upstream = _Upstream(httpx_mock, "driver")
+
+        status, reply = await _reply(client, api_key)
+
+        assert upstream.sent == [("driver", "test")]
+        assert reply == (
+            "ok\n\n[OOC: GitV: Verification did not run: it is on, but no endpoint is set for any "
+            "of its rules. No rule checked the reply.]"
+        )
+
+    async def test_a_streamed_reply_carries_it_too(self, admin_client, httpx_mock, proxy_settings):
+        client, _, api_key = admin_client
+        await self._verification_with_no_judge(client)
+        _Upstream(httpx_mock, "driver")
+
+        resp = await client.post(PATH, json={"model": "test", "stream": True, "messages": [
+            {"role": "user", "content": "Hi"},
+        ]}, headers={"Authorization": f"Bearer {api_key}", "x-conversation-id": "chat-no-judge"})
+
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert _sse_text(resp) == (
+            "ok\n\n[OOC: GitV: Verification did not run: it is on, but no endpoint is set for any "
+            "of its rules. No rule checked the reply.]"
+        )
+
+    async def test_a_judge_that_is_no_longer_there_is_named(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """The pick stays in the settings after its endpoint is turned off."""
+        client, _, api_key = admin_client
+        driver = await _endpoint(client, "Main", "driver")
+        judge = await _endpoint(client, "Verifier", "verifier", default_model="judge-model")
+        put = await client.put("/api/settings", json={"default_endpoint_id": driver["id"]})
+        rule = await client.post("/api/verification/rules", json={
+            "name": "Char Check", "prompt": "Response must stay in character.",
+        })
+        assert rule.status_code == 201, rule.text
+        put = await client.put("/api/verification/settings", json={
+            "verification_enabled": True, "verification_endpoint_id": judge["id"],
+        })
+        assert put.status_code == 200, put.text
+        off = await client.put(f"/api/endpoints/{judge['id']}", json={"enabled": False})
+        assert off.status_code == 200, off.text
+        upstream = _Upstream(httpx_mock, "driver")
+
+        status, reply = await _reply(client, api_key)
+
+        assert upstream.sent == [("driver", "test")]
+        assert reply == (
+            "ok\n\n[OOC: GitV: Verification did not run: the endpoint picked for it is missing or "
+            "disabled. No rule checked the reply.]"
+        )
+
+    async def _two_rules(self, client, second_endpoint: str | None = None) -> dict:
+        """A rule that checks on an endpoint of its own, beside one with none.
+        With no judge picked, the first is what keeps verification running."""
+        driver = await _endpoint(client, "Main", "driver")
+        judge = await _endpoint(client, "Verifier", "verifier", default_model="judge-model")
+        put = await client.put("/api/settings", json={"default_endpoint_id": driver["id"]})
+        assert put.status_code == 200, put.text
+        first = await client.post("/api/verification/rules", json={
+            "name": "Tone", "prompt": "Stay in voice.", "verification_endpoint_id": judge["id"],
+        })
+        assert first.status_code == 201, first.text
+        second = {"name": "Length", "prompt": "Keep it short."}
+        if second_endpoint:
+            second["verification_endpoint_id"] = second_endpoint
+        created = await client.post("/api/verification/rules", json=second)
+        assert created.status_code == 201, created.text
+        put = await client.put("/api/verification/settings", json={"verification_enabled": True})
+        assert put.status_code == 200, put.text
+        return created.json()
+
+    async def test_one_rule_with_no_endpoint_beside_one_that_checks_says_so(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """The first rule checks the reply; the second never does, and used to
+        leave nothing that said so."""
+        client, _, api_key = admin_client
+        await self._two_rules(client)
+        upstream = _Upstream(httpx_mock, "driver", "verifier", ok_content={"verifier": APPROVE})
+
+        status, reply = await _reply(client, api_key)
+
+        assert upstream.sent == [("driver", "test"), ("verifier", "judge-model")]
+        assert reply == (
+            "ok\n\n[OOC: GitV: The 'Length' check did not run: no endpoint is set for it. "
+            "The reply was not checked.]"
+        )
+
+    async def test_a_rule_whose_own_endpoint_is_no_longer_there_is_named(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        client, _, api_key = admin_client
+        gone = await _endpoint(client, "Old Judge", "old-judge", default_model="old-model")
+        await self._two_rules(client, second_endpoint=gone["id"])
+        off = await client.put(f"/api/endpoints/{gone['id']}", json={"enabled": False})
+        assert off.status_code == 200, off.text
+        upstream = _Upstream(httpx_mock, "driver", "verifier", ok_content={"verifier": APPROVE})
+
+        status, reply = await _reply(client, api_key)
+
+        assert upstream.sent == [("driver", "test"), ("verifier", "judge-model")]
+        assert reply == (
+            "ok\n\n[OOC: GitV: The 'Length' check did not run: the endpoint set for it is missing "
+            "or disabled. The reply was not checked.]"
+        )
+
+    async def test_a_rule_that_checks_by_its_regex_alone_says_nothing(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """Its regex did the checking, so nothing is left that did not run."""
+        client, _, api_key = admin_client
+        driver = await _endpoint(client, "Main", "driver")
+        put = await client.put("/api/settings", json={"default_endpoint_id": driver["id"]})
+        assert put.status_code == 200, put.text
+        rule = await client.post("/api/verification/rules", json={
+            "name": "No Slop", "prompt": "Reject slop.",
+            "regex_pattern": r"\bshivers down (?:his|her|their) spine\b",
+        })
+        assert rule.status_code == 201, rule.text
+        put = await client.put("/api/verification/settings", json={"verification_enabled": True})
+        assert put.status_code == 200, put.text
+        upstream = _Upstream(httpx_mock, "driver")
+
+        status, reply = await _reply(client, api_key)
+
+        assert upstream.sent == [("driver", "test")]
+        assert reply == "ok"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_a_command_tag_that_turns_verification_off_leaves_no_note(
+        self, admin_client, httpx_mock, proxy_settings, stream
+    ):
+        """The player asked for no check on this reply; that is not a failure.
+        On a stream the decision to buffer is where a verification that cannot
+        run is noticed, so the tag has to be read first there."""
+        client, _, api_key = admin_client
+        await self._verification_with_no_judge(client)
+        _Upstream(httpx_mock, "driver")
+
+        resp = await client.post(PATH, json={"model": "test", "stream": stream, "messages": [
+            {"role": "user", "content": "Hi <VERIFY:off>"},
+        ]}, headers={"Authorization": f"Bearer {api_key}", "x-conversation-id": "chat-off"})
+        content = _sse_text(resp) if stream else resp.json()["choices"][0]["message"]["content"]
+
+        assert resp.status_code == 200, resp.text
+        assert content == "ok"
+
+    async def test_a_rule_whose_regex_does_not_compile_and_that_has_no_endpoint_says_so(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """A rule saved before the pattern was checked at save time."""
+        client, _, api_key = admin_client
+        rule = await self._verification_with_no_judge(client)
+        async with TestSessionLocal() as db:
+            await db.execute(text("UPDATE verification_rules SET regex_pattern = '(' WHERE id = :id"),
+                             {"id": rule["id"]})
+            await db.commit()
+        _Upstream(httpx_mock, "driver")
+
+        status, reply = await _reply(client, api_key)
+
+        assert reply == (
+            "ok\n\n[OOC: GitV: The 'Char Check' check did not run: its regex does not compile and "
+            "no endpoint is set for it. The reply was not checked.]"
+        )
+
+    async def test_a_stage_check_with_no_endpoint_says_so(self, admin_client, httpx_mock, proxy_settings):
+        client, _, api_key = admin_client
+        await TestAMapStage()._map_on(client, verification_enabled=True)
+        await _endpoint(client, "Planner", "planner", role_tag="planner")
+        upstream = _Upstream(httpx_mock, "default", "planner")
+
+        status, reply = await _reply(client, api_key)
+
+        assert upstream.sent == [("planner", "test")]
+        assert reply == (
+            "ok\n\n[OOC: GitV: The check of stage 'Plan' did not run: no endpoint is set for it. "
+            "The stage's output was kept unchecked.]"
+        )
+
+    async def test_a_stage_check_cut_short_by_an_exception_says_so(
+        self, admin_client, monkeypatch, proxy_settings
+    ):
+        client, _, _ = admin_client
+        await TestAMapStage()._map_on(client, verification_enabled=True)
+        await _verification_on(client)
+        uid = await _me(client)
+        body = _traced_body(uid)
+        async with TestSessionLocal() as db:
+            stage = (await db.execute(select(MapStage).where(MapStage.name == "Plan"))).scalar_one()
+
+        def cannot_build(content: str, stage: MapStage) -> list[dict[str, str]]:
+            raise RuntimeError("the judge's prompt could not be built")
+
+        monkeypatch.setattr("app.services.map_pipeline._build_stage_verification_body", cannot_build)
+
+        approved, reason, errored = await _verify_stage("A reply.", stage, uid, body_json=body)
+
+        # It degrades as it always did: approved, and marked as never having run.
+        assert (approved, errored) == (True, True)
+        assert "an exception" in reason
+        assert _notices(body) == [
+            "[OOC: GitV: The check of stage 'Plan' did not run: an exception interrupted it. "
+            "The stage's output was kept unchecked.]"
+        ]
+
+    async def test_a_passenger_call_with_no_endpoint_at_all_says_so(self, admin_client):
+        """Unreachable while a reply has an endpoint to go to -- a tag that
+        matches nothing starts on the default one -- so it is called directly."""
+        client, _, _ = admin_client
+        uid = await _me(client)
+        body = _traced_body(uid)
+
+        text, error = await (await _handler(body, uid)).call(
+            tag="tool_use", instructions="i", context="c", model=""
+        )
+
+        assert (text, error) == (None, "no_endpoint")
+        assert "passenger_error_1" in _stage_names(body)
+        assert _notices(body) == [
+            "[OOC: GitV: A Passenger call (tag 'tool_use') did not run: no enabled endpoint carries "
+            "that tag and none is set as the default. The script that asked for it got nothing.]"
+        ]
+
+    async def test_a_passenger_call_with_no_tag_and_no_endpoint_says_so(self, admin_client):
+        client, _, _ = admin_client
+        uid = await _me(client)
+        body = _traced_body(uid)
+
+        text, error = await (await _handler(body, uid)).call(
+            tag="", instructions="i", context="c", model=""
+        )
+
+        assert (text, error) == (None, "no_endpoint")
+        assert _notices(body) == [
+            "[OOC: GitV: A Passenger call did not run: no endpoint is enabled. "
+            "The script that asked for it got nothing.]"
+        ]
+
+    async def test_a_scenario_summary_with_no_endpoint_says_so(self, admin_client):
+        client, _, _ = admin_client
+        created = await client.post("/api/scenario-rules", json={
+            "name": "Compress", "fire_position": "pre", "model": "fancy", "prompt": "Summarize.",
+        })
+        assert created.status_code == 201, created.text
+        async with TestSessionLocal() as db:
+            rule = (await db.execute(
+                select(ScenarioRule).where(ScenarioRule.id == created.json()["id"])
+            )).scalar_one()
+        body = _traced_body(rule.user_id)
+
+        summary = await _call_summarization_llm(
+            "The party travels for days.", "Summarize.", rule, rule.user_id, body_json=body
+        )
+
+        assert summary is None
+        assert _notices(body) == [
+            "[OOC: GitV: The 'Compress' scenario summary did not run: no endpoint is set for it. "
+            "The scenario was sent as it was.]"
+        ]
+
+    async def test_a_lexicon_compile_with_no_endpoint_says_so(self, admin_client):
+        client, _, _ = admin_client
+        uid = await _me(client)
+        body = _traced_body(uid, [{"role": "user", "content": "We reach the gates of Ironhold."}])
+
+        result = await run_lexicon_compile(body, uid, {}, "chat-lex", "Ironhold")
+
+        assert (result["status"], result["reason"]) == ("skipped", "no enabled endpoint")
+        assert _notices(body) == [
+            "[OOC: GitV: The lexicon compile did not run: no endpoint is enabled for it. "
+            "Nothing was written for 'Ironhold'.]"
+        ]
+
+    async def _summary_due(self, client, **settings: Any) -> None:
+        """Summarization on, and a threshold any chat passes."""
+        driver = await _endpoint(client, "Driver", "driver")
+        put = await client.put("/api/settings", json={"default_endpoint_id": driver["id"]})
+        assert put.status_code == 200, put.text
+        put = await client.put("/api/summarization/settings", json={
+            "summarization_enabled": True, "summarization_token_threshold": 1, **settings,
+        })
+        assert put.status_code == 200, put.text
+
+    async def _chat(self, client, api_key) -> httpx.Response:
+        lines = [
+            "We set out at dawn.", "The road runs north.", "By dusk we see the pass.",
+            "A cold wind comes down it.", "We make camp below it.", "In the night, something calls.",
+            "None of us goes to look.", "At first light the pass is empty.", "We climb.",
+        ]
+        return await client.post(PATH, json={"model": "test", "stream": False, "messages": [
+            {"role": "user" if index % 2 == 0 else "assistant", "content": line}
+            for index, line in enumerate(lines)
+        ]}, headers={"Authorization": f"Bearer {api_key}", "x-conversation-id": "chat-summ"})
+
+    async def test_a_summary_that_is_due_with_no_endpoint_picked_says_so(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """The conversation grows as if it were being summed up, and nothing
+        said that it never was."""
+        client, _, api_key = admin_client
+        await self._summary_due(client)
+        upstream = _Upstream(httpx_mock, "driver")
+
+        resp = await self._chat(client, api_key)
+
+        assert upstream.sent == [("driver", "test")]
+        assert resp.json()["choices"][0]["message"]["content"] == (
+            "ok\n\n[OOC: GitV: The summary did not run: no endpoint is picked for it. "
+            "The conversation went on without a new summary.]"
+        )
+
+    async def test_a_summary_whose_endpoint_is_no_longer_there_is_named(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        client, _, api_key = admin_client
+        summ = await _endpoint(client, "Summ", "summ")
+        await self._summary_due(client, summarization_endpoint_id=summ["id"])
+        off = await client.put(f"/api/endpoints/{summ['id']}", json={"enabled": False})
+        assert off.status_code == 200, off.text
+        upstream = _Upstream(httpx_mock, "driver")
+
+        resp = await self._chat(client, api_key)
+
+        assert upstream.sent == [("driver", "test")]
+        assert resp.json()["choices"][0]["message"]["content"] == (
+            "ok\n\n[OOC: GitV: The summary did not run: the endpoint picked for it is missing or "
+            "disabled. The conversation went on without a new summary.]"
+        )
+
+    async def test_no_summary_due_leaves_no_note(self, admin_client, httpx_mock, proxy_settings):
+        """Nothing was about to run, so nothing is said not to have."""
+        client, _, api_key = admin_client
+        await self._summary_due(client, summarization_token_threshold=100000)
+        upstream = _Upstream(httpx_mock, "driver")
+
+        resp = await self._chat(client, api_key)
+
+        assert upstream.sent == [("driver", "test")]
+        assert resp.json()["choices"][0]["message"]["content"] == "ok"
+
+    async def test_summarization_off_leaves_no_note(self, admin_client, httpx_mock, proxy_settings):
+        client, _, api_key = admin_client
+        driver = await _endpoint(client, "Driver", "driver")
+        assert (await client.put("/api/settings", json={"default_endpoint_id": driver["id"]})).status_code == 200
+        upstream = _Upstream(httpx_mock, "driver")
+
+        resp = await self._chat(client, api_key)
+
+        assert upstream.sent == [("driver", "test")]
+        assert resp.json()["choices"][0]["message"]["content"] == "ok"
 
 
 class TestACantripDraft:

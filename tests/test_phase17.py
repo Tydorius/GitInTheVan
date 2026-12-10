@@ -628,6 +628,31 @@ class TestPassengerPipeline:
             "The script that asked for it got nothing.]"
         )
 
+    async def test_e2e_the_note_is_in_a_streamed_reply_too(self, admin_client, httpx_mock):
+        """A stream is held back while GitInTheVan works on it, so the note
+        queued on the way out is in the SSE the client receives."""
+        from tests.test_failover import _sse_text
+
+        client, _, api_key = admin_client
+        await _make_endpoint(client, "Driver", "driver.test")
+        await _make_endpoint(client, "Tools", "psg.test", role_tag="tool_use")
+        await _make_cantrip(client, PASSENGER_SCRIPT)
+        httpx_mock.add_response(url="http://psg.test/v1/chat/completions", status_code=500,
+                                json={"error": {"message": "out of credits"}})
+        httpx_mock.add_response(url="http://driver.test/v1/chat/completions",
+                                json=_upstream("The tavern door swings open."))
+
+        resp = await client.post("/v1/chat/completions", json=_chat_body("Hello", stream=True),
+                                 headers={"Authorization": f"Bearer {api_key}"})
+
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert _sse_text(resp) == (
+            "The tavern door swings open.\n\n[OOC: GitV: A Passenger call (tag 'tool_use') failed: "
+            "model 'gpt-4' failed on endpoint 'Tools' (HTTP 500: out of credits). "
+            "The script that asked for it got nothing.]"
+        )
+
     async def test_e2e_a_call_answered_by_a_later_attempt_is_written_into_the_reply(
         self, admin_client, httpx_mock
     ):

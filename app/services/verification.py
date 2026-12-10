@@ -302,7 +302,11 @@ async def check_response(
         candidates = _judge_candidates(rule, endpoint, model, rule_endpoints, rule_chains)
         if not candidates:
             has_regex = bool((getattr(rule, "regex_pattern", "") or "").strip())
+            # Why the check could not run, when it could not. A regex that
+            # passed did the checking on its own, so that rule leaves no note.
+            not_run = ""
             if id(rule) in regex_errored_rules:
+                not_run = "its regex does not compile and no endpoint is set for it"
                 judgments.append(
                     VerificationJudgment(
                         violation=False,
@@ -329,6 +333,11 @@ async def check_response(
                     )
                 )
             else:
+                not_run = (
+                    "the endpoint set for it is missing or disabled"
+                    if getattr(rule, "verification_endpoint_id", None)
+                    else "no endpoint is set for it"
+                )
                 judgments.append(
                     VerificationJudgment(
                         violation=False,
@@ -338,6 +347,13 @@ async def check_response(
                         thinking=judge_error_note("no available endpoint", rule.name),
                         errored=True,
                     )
+                )
+            if not_run:
+                from app.services.upstream import _note_did_not_run
+
+                # The reply goes on unchecked by this rule; the player is told.
+                _note_did_not_run(
+                    body_json, f"The '{rule.name}' check", not_run, "The reply was not checked."
                 )
             continue
 
@@ -599,8 +615,15 @@ def _has_rule_endpoint(rules: list[VerificationRule]) -> bool:
 
 
 async def load_verification_config(
-    db: AsyncSession, user_id: str, tags: list | None = None
+    db: AsyncSession, user_id: str, tags: list | None = None, *,
+    body_json: dict[str, Any] | None = None,
 ) -> tuple[list[VerificationRule], Endpoint | None, str, int]:
+    """The rules this request checks with, the judge endpoint and model, the cap.
+
+    Verification is on and rules are active, but not one of them can run --
+    no regex, no endpoint -- is not the same as verification off, and with
+    `body_json` the reply is told.
+    """
     settings_result = await db.execute(
         select(UserSettings).where(UserSettings.user_id == user_id)
     )
@@ -637,6 +660,17 @@ async def load_verification_config(
         endpoint = ep_result.scalar_one_or_none()
 
     if endpoint is None and not _has_regex_rule(rules) and not _has_rule_endpoint(rules):
+        if body_json is not None:
+            from app.services.upstream import _note_did_not_run
+
+            # Until 0.55.0 this read as verification off, and nothing said so.
+            _note_did_not_run(
+                body_json, "Verification",
+                "the endpoint picked for it is missing or disabled"
+                if user_settings.verification_endpoint_id
+                else "it is on, but no endpoint is set for any of its rules",
+                "No rule checked the reply.",
+            )
         return [], None, "", 0
 
     max_retries = max(r.max_retries for r in rules)
@@ -648,9 +682,18 @@ async def load_verification_config(
     return rules, endpoint, user_settings.verification_model, max_retries
 
 
-async def is_verification_enabled(user_id: str, tags: list | None = None) -> bool:
+async def is_verification_enabled(
+    user_id: str, tags: list | None = None, *, body_json: dict[str, Any] | None = None
+) -> bool:
+    """Whether this request's reply is checked.
+
+    With `body_json`, a verification that is on but cannot run on anything is
+    said in the reply here. A streamed request that is not checked is never
+    buffered and never reaches `run_verification_loop`, so this is its only
+    chance to be told.
+    """
     async with async_session() as db:
-        rules, endpoint, _, _ = await load_verification_config(db, user_id, tags)
+        rules, endpoint, _, _ = await load_verification_config(db, user_id, tags, body_json=body_json)
         return len(rules) > 0 and (
             endpoint is not None or _has_regex_rule(rules) or _has_rule_endpoint(rules)
         )
@@ -660,6 +703,8 @@ async def prepare_verification_run(
     db: AsyncSession,
     user_id: str,
     tags: list | None = None,
+    *,
+    body_json: dict[str, Any] | None = None,
 ) -> tuple[
     list[VerificationRule],
     Endpoint | None,
@@ -673,7 +718,7 @@ async def prepare_verification_run(
     from app.services.routing import _build_failover_chain, _endpoint_to_candidate
 
     rules, v_endpoint, v_model, max_retries = await load_verification_config(
-        db, user_id, tags
+        db, user_id, tags, body_json=body_json
     )
     user_verification_layer = await _load_verification_param_layer(db, user_id)
 
@@ -750,7 +795,7 @@ async def run_verification_loop(
             user_verification_layer,
             rule_endpoints,
             rule_chains,
-        ) = await prepare_verification_run(db, user_id, tags)
+        ) = await prepare_verification_run(db, user_id, tags, body_json=body_json)
 
     forbidden_summary = response_data.pop("_gitv_forbidden_summary", "")
 

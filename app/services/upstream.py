@@ -454,10 +454,32 @@ def _note_failed_call(
     """
     if body_json is None or not failed:
         return
+
+    _queue_failure_note(body_json, f"{section} failed: {_what_failed(failed)}. {consequence}")
+
+
+def _note_did_not_run(
+    body_json: dict[str, Any] | None, section: str, reason: str, consequence: str
+) -> None:
+    """Tell the player that a call could not start, and what happens instead.
+
+    No endpoint is set for the call, so nothing was attempted and there is no
+    attempt to name -- only `reason`. Such a step must not look like one that
+    ran: a rule with no judge passes every reply unchecked, and the player is
+    the one who can fix that. `section` reads as the player should see it,
+    already capitalised.
+    """
+    if body_json is None:
+        return
+
+    _queue_failure_note(body_json, f"{section} did not run: {reason}. {consequence}")
+
+
+def _queue_failure_note(body_json: dict[str, Any], text: str) -> None:
+    """Queue one note for the reply, once, and put it on the Debug timeline."""
     from app.services.debug import debug_capture_response
     from app.services.lexicon import build_notice
 
-    text = f"{section} failed: {_what_failed(failed)}. {consequence}"
     stamped = build_notice(text)
     pending = body_json.setdefault("_gitv_pending_notices", [])
     if stamped not in pending:

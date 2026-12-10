@@ -175,7 +175,13 @@ class PassengerHandler:
         self, tag: str, instructions: str, context: str, model: str, n: int
     ) -> tuple[str | None, str]:
         from app.services.proxy import _build_upstream_url, _do_forward, _flag_injection_content, auth_headers
-        from app.services.upstream import _fallback_notice, _note_detail, _note_failed_call, _note_fallback
+        from app.services.upstream import (
+            _fallback_notice,
+            _note_detail,
+            _note_did_not_run,
+            _note_failed_call,
+            _note_fallback,
+        )
 
         section = "a Passenger call" + (f" (tag '{tag}')" if tag else "")
 
@@ -190,6 +196,13 @@ class PassengerHandler:
             self._capture_error(
                 n, "no_endpoint",
                 f"No enabled endpoint for tag '{tag or '(default)'}'; the request forwards untouched.",
+            )
+            # The script gets nothing and the request goes on; the player is told.
+            _note_did_not_run(
+                self.body_json, section[0:1].upper() + section[1:],
+                "no enabled endpoint carries that tag and none is set as the default" if tag
+                else "no endpoint is enabled",
+                "The script that asked for it got nothing.",
             )
             return None, "no_endpoint"
 

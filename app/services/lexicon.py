@@ -458,6 +458,12 @@ async def run_lexicon_compile(
         debug_capture(body_json, "lexicon_compiler", "Lexicon Compiler",
                       detail="Skipped: no enabled endpoint for the lexicon compiler",
                       metadata=result)
+        from app.services.upstream import _note_did_not_run
+
+        _note_did_not_run(
+            body_json, "The lexicon compile", "no endpoint is enabled for it",
+            f"Nothing was written for '{name_arg}'.",
+        )
         return result
 
     user_parts = [f"Compile a lorebook entry for: {name_arg}"]
