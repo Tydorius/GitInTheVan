@@ -2,7 +2,7 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
-## [0.55.0]
+## [0.55.0] - 2026-12-10
 
 Failure-behaviour release. What happens when a call fails was decided by the endpoint's Role Tag: any failure moved the request to the next endpoint with the same tag, and a request whose every attempt had failed came back as an HTTP 503. Both are replaced. An endpoint now answers for itself, its own settings say what a failure does, and a failure the player needs to see arrives as the chat reply.
 
