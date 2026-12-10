@@ -323,8 +323,9 @@ Click **"+ Add Endpoint"** to open the endpoint form:
 - **Context Window**: The context window of this endpoint's models, in tokens. It sizes the injection budget for cantrips, lorebooks and memory. `0` leaves it to the model's own entry in **Models**, then to the model's name. See [Context Window](#context-window)
 - **Models**: An optional curated list of the models this endpoint offers. Add them by hand or press **Fetch from provider**. The list feeds the model pickers on Verification, Maps, Memory and Settings, and gives each model somewhere to carry its own parameters, and its own context window where it needs one. Every model field still accepts a name that is not listed
 - **Endpoint Parameters**: Request parameters sent on every call routed through this endpoint. See [Model Parameters](#model-parameters)
-- **Role Tag**: Endpoints sharing a tag form a failover chain
-- **Priority**: Position in that chain — 1 is tried first
+- **Role Tag**: A role that map stages, Passenger calls and verification rules can ask for by name. Endpoints never answer for one another unless one is named as the other's failover. See [On Failure](#on-failure)
+- **Priority**: Order among endpoints that share a tag when a stage or a call picks them by it (1 is first). It also decides which endpoint is the default when none is set
+- **On failure**: What a call does when it fails on this endpoint. See [On Failure](#on-failure)
 - **Enabled**: Toggle whether this endpoint is active
 
 <a id="context-window"></a>
@@ -359,28 +360,62 @@ Each endpoint card displays its associated `gitv_` API keys. These are the keys 
 
 Default keys (not mapped to a specific endpoint) route to your configured default endpoint. These are listed in a separate card below the endpoint cards.
 
-### Failover, Role Tags and Priority
+<a id="on-failure"></a>
 
-Endpoints that share a **Role Tag** form a failover chain. When a request is
-routed to one of them and it fails — any HTTP status other than 200, or a
-connection error — the next endpoint in the chain is tried, in **Priority**
-order (1 first). Only when every candidate has failed does the request return an
-error. That error names each endpoint it tried, with the status and the
-provider's own reason (cut to 200 characters), so an endpoint that is out of
-credit or does not know the model says so. The same reason appears on the
-failed attempt in [Debug](#debug).
+### On Failure: Retries and Failover
 
-There is deliberately no retryable/non-retryable distinction. Candidates may
-carry different models, keys and providers — a free OpenRouter key falling back
-to a paid endpoint is the case this exists for — so any failure is worth trying
-the next one.
+Every endpoint answers for itself. When a call fails on it — any HTTP status
+other than 200, or a connection error — the endpoint's own **On failure**
+settings decide what happens next, in this order:
 
-- **Role Tag**: `default` unless you change it. Tag two endpoints `driver` and
-  they back each other up. **Custom Tag Name** appears when you pick `custom`.
-- **Priority**: position in the chain. Ties break on creation order.
+1. **Also try the Default Model** (on unless you turn it off). One more call
+   on the same endpoint with its **Default Model**. Nothing is added when the
+   request already used it.
+2. **Failover endpoint**. The call moves to the endpoint you picked. It is
+   sent the **Model to use on the failover endpoint** when you entered one,
+   else the model the request named, else that endpoint's own **Default
+   Model**. That endpoint follows *its* **On failure** settings, so it can
+   name a failover of its own. No endpoint is tried twice, and a failover
+   endpoint that has been disabled or deleted ends the chain there.
 
-The chain applies to the Driver call, to map stages, and to the
-verification judge and the verification retry.
+When a call arrives that way, the reply carries a note saying what failed
+and what answered:
+
+```
+[OOC: GitV: model 'claude-sonnet-4' failed on endpoint 'OpenRouter' (HTTP 402: insufficient credits); fell back to default model 'gpt-4o-mini' for the main reply]
+```
+
+The note is added after verification, and GitInTheVan strips its own notes
+out of the history the client sends back, so no model ever reads one.
+
+**When every attempt has failed, the failure is the reply.** A chat client
+shows an HTTP error as a generic failure of its own, so GitInTheVan answers
+with an assistant message instead:
+
+```
+[OOC: GitV: The main reply failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key); model 'gpt-4o-mini' failed on endpoint 'OpenAI' (HTTP 401: invalid api key)]
+```
+
+For a [map](#maps), the note names the stage and the map.
+
+The setting applies wherever GitInTheVan uses the endpoint: the main reply
+(including the rounds of a model using tools), the verification retry, the
+verification judge, map stages and Passenger calls. Three things are as they
+were:
+
+- A **verification judge** that cannot run does not block the reply. The
+  reply is returned unchecked, and the [Verification](#verification) log
+  marks the rule as not having run.
+- A **Passenger** call that fails resolves to `null`. The script that asked
+  for it gets nothing, and the request goes on.
+- A **tagged** map stage or Passenger call still tries each endpoint that
+  carries its tag, in **Priority** order. The tag is the choice you made for
+  that call; each endpoint then follows its own **On failure** settings.
+
+**Role Tag** and **Priority** are for being picked: a stage, a Passenger call
+or a verification rule asks for endpoints by role, and **Priority** orders
+the ones that answer. Sharing a tag does not make one endpoint another's
+backup — **Failover endpoint** does.
 
 ### Content Bypass (Per-Endpoint)
 
@@ -889,9 +924,9 @@ How calls behave:
   your own *Call Budget Per Request* (Settings → Passenger, 0 = no
   self-imposed limit).
 - **Endpoint resolution by tag**: the call goes to your enabled endpoints
-  carrying that role tag, in priority order, with automatic failover — the
-  same treatment the Driver gets. An empty or unmatched tag falls back to
-  your default endpoint chain.
+  carrying that role tag, in priority order. Each of them then follows its
+  own [On Failure](#on-failure) settings — its Default Model, its failover
+  endpoint. An empty or unmatched tag falls back to your default endpoint.
 - **A wait is a wait**: a call you never `await` cannot deliver its result.
   Results are capped at 64 KB (truncated with a marker).
 - **Fully instrumented**: every attempt appears in the Debug timeline

@@ -216,7 +216,7 @@ class TestFailoverReResolves:
                 "parameters": [{"name": "reasoning_effort", "type": "string", "value": "max"}],
             },
         )
-        await client.post(
+        ep2 = await client.post(
             "/api/endpoints",
             json={
                 "name": "Fallback", "base_url": "http://fallback.test", "api_key": "sk-2",
@@ -224,6 +224,11 @@ class TestFailoverReResolves:
                 "parameters": [{"name": "reasoning_effort", "type": "string", "value": "low"}],
             },
         )
+        # Since 0.55.0 an endpoint hands over only to the endpoint it names.
+        linked = await client.put(f"/api/endpoints/{ep1.json()['id']}", json={
+            "failover_endpoint_id": ep2.json()["id"],
+        })
+        assert linked.status_code == 200, linked.text
         await client.put("/api/settings", json={"default_endpoint_id": ep1.json()["id"]})
 
         httpx_mock.add_response(

@@ -221,9 +221,10 @@ async def check_response(
     """Judge `content` against each rule, one upstream call per rule.
 
     Every call goes through `proxy._do_forward`, so a judge on a provider
-    endpoint routes through LiteLLM exactly as the driver does. Each rule walks
-    its own failover chain; a candidate that does not answer with 200 advances to
-    the next, and only an exhausted chain produces an errored judgment.
+    endpoint routes through LiteLLM exactly as the driver does. Each rule
+    makes the attempts its judge endpoint allows on failure, the same ones
+    any other call on that endpoint makes; only when they are exhausted is
+    the judgment marked errored.
 
     A non-200 has always meant "no violation, continue" -- an unreachable judge
     must not block the user's response. That is preserved, but the judgment is
@@ -342,9 +343,19 @@ async def check_response(
         messages = _build_verification_messages(content, rule.prompt, forbidden_context)
         judged = False
         last_detail = "an unknown error"
+        # Every attempt that failed, as the fallback notice names it.
+        failed: list[dict[str, str]] = []
 
-        for attempt, candidate in enumerate(candidates):
-            judge_model = candidate.model or model or "gpt-4"
+        from app.services.debug_metrics import error_message
+        from app.services.routing import attempts_for
+        from app.services.upstream import _fallback_notice, _note_detail, _note_fallback
+
+        # The judge model on the configured endpoint, then what that endpoint
+        # allows on failure -- its Default Model, the endpoint it links to --
+        # the same attempts any other call on it would make.
+        for attempt_no, attempt in enumerate(attempts_for(candidates)):
+            candidate = attempt.candidate
+            judge_model = attempt.model or model or "gpt-4"
             params = resolve_judge_params_for_candidate(
                 user_param_layer or [], candidate, judge_model, rule
             )
@@ -384,11 +395,16 @@ async def check_response(
                     endpoint_name=candidate.endpoint_name,
                     provider=candidate.provider,
                     model_requested=judge_model,
-                    failover_attempt=attempt,
+                    failover_attempt=attempt_no,
                     error=f"{type(exc).__name__}: {exc}"[:500],
                     rule_id=rule.id,
                 )
                 last_detail = "an exception"
+                failed.append({
+                    "endpoint": candidate.endpoint_name,
+                    "model": judge_model,
+                    "error": _note_detail(f"{type(exc).__name__}: {exc}"),
+                })
                 continue
 
             record_llm_call(
@@ -402,7 +418,7 @@ async def check_response(
                 endpoint_name=candidate.endpoint_name,
                 provider=candidate.provider,
                 model_requested=judge_model,
-                failover_attempt=attempt,
+                failover_attempt=attempt_no,
                 rule_id=rule.id,
             )
 
@@ -412,6 +428,12 @@ async def check_response(
                     status_code, rule.name, candidate.endpoint_name, str(data)[:200],
                 )
                 last_detail = f"a {status_code} error"
+                reason = _note_detail(error_message(data))
+                failed.append({
+                    "endpoint": candidate.endpoint_name,
+                    "model": judge_model,
+                    "error": f"HTTP {status_code}" + (f": {reason}" if reason else ""),
+                })
                 continue
 
             choices = data.get("choices") or []
@@ -421,12 +443,26 @@ async def check_response(
                     rule.name, candidate.endpoint_name,
                 )
                 last_detail = "empty choices"
+                failed.append({
+                    "endpoint": candidate.endpoint_name,
+                    "model": judge_model,
+                    "error": "empty choices",
+                })
                 continue
 
             from app.services.upstream import extract_response_text
             llm_content = extract_response_text(data)
             message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
             thinking = (message.get("reasoning_content", "") or message.get("thinking", "")) if isinstance(message, dict) else ""
+
+            if failed and body_json is not None:
+                _note_fallback(
+                    body_json,
+                    _fallback_notice(
+                        failed, candidate.endpoint_name, judge_model, attempt.default_retry,
+                        f"the '{rule.name}' check", named=candidates[0].model or model,
+                    ),
+                )
 
             judgment = _parse_judgment(llm_content, rule.name)
             judgment.thinking = thinking
@@ -637,10 +673,10 @@ async def prepare_verification_run(
     user_verification_layer = await _load_verification_param_layer(db, user_id)
 
     rule_endpoints: dict[str, tuple[Endpoint, str]] = {}
-    # A judge gets the same failover treatment as the driver and map stages:
-    # the configured endpoint first, then its tag-mates. Built here because
-    # `_build_failover_chain` needs the session, and every caller closes it
-    # before any upstream call.
+    # A judge gets the same failover treatment as the driver: the configured
+    # endpoint first, then the endpoint it links to as its failover. Built here
+    # because `_build_failover_chain` needs the session, and every caller
+    # closes it before any upstream call.
     rule_chains: dict[str, list[FailoverEndpoint]] = {}
     chain_cache: dict[str, list[FailoverEndpoint]] = {}
     for rule in rules:
@@ -815,6 +851,7 @@ async def run_verification_loop(
                 if driver_chain and path:
                     retry_data, retry_status = await _forward_with_failover(
                         body_json, driver_chain, method, path, headers, timeout, retry_body_bytes,
+                        section="the verification retry",
                     )
                 else:
                     retry_started = time.monotonic()

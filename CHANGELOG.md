@@ -2,6 +2,56 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.55.0]
+
+Failure-behaviour release. What happens when a call fails was decided by the endpoint's Role Tag: any failure moved the request to the next endpoint with the same tag, and a request whose every attempt had failed came back as an HTTP 503. Both are replaced. An endpoint now answers for itself, its own settings say what a failure does, and a failure the player needs to see arrives as the chat reply.
+
+### Changed
+
+- **Endpoints no longer stand in for one another because they share a Role Tag.** An endpoint hands a call over only to the endpoint picked as its **Failover endpoint**. One endpoint may be set up for writing and another for judging, and a shared tag is not a statement that one may answer for the other.
+  - **If you relied on the old behaviour, link your endpoints.** Edit the endpoint that takes your requests and pick the endpoint under **On failure → Failover endpoint** that used to take over. Until then a failure on that endpoint ends the request, and the failure is returned to the chat.
+  - **Existing installs are not migrated.** Every **Failover endpoint** starts blank. Before the upgrade, endpoints sharing a tag took over from one another; after it, none does until you link them.
+  - This reaches every call: the main reply, the verification retry, the verification judge, a map stage pinned to an endpoint and a Passenger call. A map stage or a Passenger call that picks its endpoints **by tag** still tries each endpoint carrying that tag in Priority order, because the tag is the choice made for that call.
+- **A failed call is tried once more with the endpoint's Default Model.** On for every endpoint, existing ones included, until **Also try the Default Model** is turned off. The retry is skipped when the request already used the Default Model, and when the endpoint has none.
+  - **If an endpoint should stop rather than spend on a second model** — one used for judgement calls, say — turn **Also try the Default Model** off on it.
+- **A request whose every attempt has failed returns the failure as the chat reply.** An HTTP 503 reaches a chat client as a generic failure of its own. The reply is now an assistant message that names each attempt, with the provider's reason: `[OOC: GitV: The main reply failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key)]`. GitInTheVan strips its own notes out of the history the client sends back, so no model reads it. For a map, the note names the stage and the map.
+  - Unchanged: a verification judge that cannot run does not block the reply (it is returned unchecked, and the Verification log says so), and a Passenger call that fails resolves to `null`.
+- **A reply that arrived after a failure carries a note.** `[OOC: GitV: model 'claude-sonnet-4' failed on endpoint 'OpenRouter' (HTTP 402: insufficient credits); fell back to default model 'gpt-4o-mini' for the main reply]`. The note says which model failed where and why, what answered in its place, and for which call — the main reply, the verification retry, a map stage or a rule's check. It is added after verification, so it is never judged, and the same note is not repeated.
+- **The rounds of a model using tools take the endpoint's On failure attempts.** Each round is forwarded like the first call. Before, a round that failed ended the request, whatever the endpoint was set to do.
+- **The endpoint dialog's Role Tag help text, and the Maps page's Endpoint Tag help text**, described the removed behaviour. Both now say what a tag and Priority are for.
+
+### Added
+
+- **On failure** in the endpoint dialog (Endpoints → Edit):
+  - **Also try the Default Model** — on by default.
+  - **Failover endpoint** — None, or one of your other enabled endpoints. The endpoint picked follows its own On failure settings, so it can name a failover of its own. No endpoint is tried twice; a failover endpoint that has been disabled or deleted ends the chain there.
+  - **Model to use on the failover endpoint** — blank sends the model the request named, else that endpoint's Default Model.
+- The endpoint card shows `Fails over to: <name>`, and `No Default Model retry` where that is turned off. **Duplicate** copies all three settings.
+- Two steps on the **Debug** timeline: **Endpoint Fallback** (the note that was queued) and **Upstream Failure** (the failure that became the reply).
+- The Assistant's `report_routing` reports what each endpoint does on failure, and names a link to a disabled or deleted endpoint as a finding. `update_endpoint` documents the three fields.
+- The user guide has an **On Failure: Retries and Failover** section.
+
+### Fixed
+
+- **A map stage sent the wrong model, or none, when the request names none.** The stage used to forward whatever model the request's own endpoint had filled in. It now sends its own endpoint's Default Model, and no model when that endpoint has none.
+- **A later attempt was rebuilt from the original request.** A verification retry carries correction instructions and a tool round carries the tool results; on a failover those were dropped and the model was sent the original conversation instead. Every attempt is now built on the body that was sent.
+
+### Tests
+
+- `tests/test_failover.py` is rewritten to the new rule and `tests/test_endpoint_failure.py` is new: 82 tests for the main reply end to end, the judge, a map stage (a stage's tool round included), Passenger, the main reply's tool rounds, the body a retry carries, the Debug timeline, the attempt order, the endpoint fields and the upgrade path — the table as an install at 0.54.0 has it, the migrations, then the query routing runs.
+- The cross-user cases create a real second user: a foreign failover id is a 404 on create and on update, the user's own id is accepted, and a foreign id stored directly in the database never enters a chain.
+- Four older tests that relied on same-tag failover now link their endpoints.
+- 42 mutations, each caught by the test aimed at it: the attempt order, the link walk's owner and enabled filters, the write-time owner check, the self-reference refusal, each exit that turns a failure into the reply, each of the three migration columns, and the bracket replacement in notes.
+
+### Database
+
+- Migration `077` adds `retry_with_default_model` (true), `failover_endpoint_id` (blank) and `failover_model` (blank) to `endpoints`. Runs automatically at startup. No data is read or rewritten.
+
+### Security
+
+- A **Failover endpoint** must be one of your own endpoints: another user's endpoint id is a 404 on create and on update, the chain lookup filters by owner as the backstop, and an endpoint cannot be named as its own failover (422). Cross-user tests create a real second user, and each was run against the check removed.
+- **Square brackets are replaced in GitV notes.** A note is stripped from the history the client resends up to its closing `]`. A bracket in a provider's error text — which a failure note now carries, and which the upstream controls — would have ended the note early and left the rest of that text in the history, where the next request sends it to the model.
+
 ## [0.54.0]
 
 Context window release. The injection budget for cantrips, lorebooks and memory is a share of the model's context window, and GitInTheVan could only read that window from the model's name. A name it did not recognise — every model behind llama-swap, Ollama or vLLM — was budgeted as an 8K model: about 819 tokens for everything you inject, and nothing said so.

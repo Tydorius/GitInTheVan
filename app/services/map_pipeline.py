@@ -214,8 +214,23 @@ async def _resolve_stage_endpoint(
 ) -> tuple[list[Endpoint], str]:
     """Resolve endpoint candidates and model for a map stage.
 
-    Returns an ordered list of endpoints (for failover) plus the model. Tag
-    resolution takes priority (stage.endpoint_tag), then the specific
+    Returns an ordered list of endpoints plus the model. Each resolution
+    level of `_resolve_stage_starts` returns as soon as it finds at least one
+    match; every endpoint it names is then followed by the endpoint it links
+    to as its failover, so a stage's call gets the same on-failure attempts
+    on an endpoint that any other call would."""
+    endpoints, model = await _resolve_stage_starts(db, stage, user_id, body_json)
+    from app.services.routing import with_failover_links
+
+    return await with_failover_links(db, endpoints, user_id), model
+
+
+async def _resolve_stage_starts(
+    db, stage: MapStage, user_id: str, body_json: dict[str, Any] | None = None
+) -> tuple[list[Endpoint], str]:
+    """Resolve the endpoints a map stage starts from, and the model.
+
+    Tag resolution takes priority (stage.endpoint_tag), then the specific
     endpoint_id pin, then the user default, then the first enabled endpoint.
     Each resolution level returns as soon as it finds at least one match."""
     from app.services.routing import resolve_endpoints_by_tag
@@ -748,6 +763,16 @@ async def _scan_stage_forbidden(
     ])
 
 
+def _stage_section(body_json: dict[str, Any], stage_index: int | None) -> str:
+    """How the player reads the stage in a fallback notice or a failure reply."""
+    info = body_json.get("_gitv_stage_info") or {}
+    number = stage_index + 1 if stage_index is not None else ""
+    name = info.get("name") or ""
+    where = f"stage {number} '{name}'" if name else (f"stage {number}" if number != "" else "a stage")
+    map_name = info.get("map") or ""
+    return f"{where} of map '{map_name}'" if map_name else where
+
+
 async def _forward_stage_llm(
     body_json: dict[str, Any],
     endpoints: list[Endpoint],
@@ -758,39 +783,57 @@ async def _forward_stage_llm(
 ) -> tuple[dict[str, Any], int]:
     """Forward a request to the stage's LLM endpoint(s) with failover.
 
-    Iterates the candidate list in order. Any failure (status != 200 or
-    exception) advances to the next endpoint. Only total exhaustion yields an
-    error status."""
+    Every attempt the stage's endpoints allow, in order (`attempts_for`): the
+    stage's model, else the request's, else the endpoint's Default Model; the
+    Default Model again when the endpoint asks for it; then the endpoint
+    linked as its failover. The stage's parameters were resolved once, for
+    the endpoint the stage landed on, and are applied as they are to each
+    attempt.
+
+    A reply that arrived after a failure carries a notice. When nothing is
+    left to try, the failure is left on the body for the proxy to turn into
+    the reply; `body_json` may be a copy, so the caller moves it across."""
     if not endpoints:
         return ({"error": {"message": "No endpoint configured for this stage"}}, 503)
 
+    from app.services.debug_metrics import PURPOSE_MAP_STAGE, error_message, record_llm_call
+    from app.services.proxy import _build_upstream_url, _do_forward, auth_headers
+    from app.services.routing import _endpoint_to_candidate, attempts_for
+    from app.services.upstream import _fallback_notice, _note_detail, _note_fallback
+
     forward_body = {k: v for k, v in body_json.items() if not k.startswith("_gitv_")}
     forward_body["stream"] = False
-
-    if model:
-        forward_body["model"] = model
-
     forward_body = apply_to_body(forward_body, configured or {})
 
-    from app.services.debug_metrics import PURPOSE_MAP_STAGE, record_llm_call
-    from app.services.proxy import _build_upstream_url, _do_forward, auth_headers
+    named = model or requested_model(body_json)
+    attempts = attempts_for([_endpoint_to_candidate(ep) for ep in endpoints], named)
+    section = _stage_section(body_json, stage_index)
+    # Every attempt that failed, as the notice and the failure reply name it.
+    failed: list[dict[str, str]] = []
 
-    for idx, endpoint in enumerate(endpoints):
+    for idx, attempt in enumerate(attempts):
+        candidate = attempt.candidate
+        trial_body = dict(forward_body)
+        # Nobody named a model when this is blank -- not the stage, the request
+        # or the endpoint handing over -- so the body's model, which is the
+        # routing endpoint's Default Model, is not this endpoint's to send.
+        if attempt.model:
+            trial_body["model"] = attempt.model
+        else:
+            trial_body.pop("model", None)
         url = _build_upstream_url(
-            endpoint.base_url, "/v1/chat/completions", endpoint.api_base_path or ""
+            candidate.base_url, "/v1/chat/completions", candidate.api_base_path
         )
-
-        headers = auth_headers(endpoint.api_key)
-
-        body_bytes = json.dumps(forward_body).encode()
+        headers = auth_headers(candidate.api_key)
+        body_bytes = json.dumps(trial_body).encode()
 
         started = time.monotonic()
         try:
             response_data, status_code = await _do_forward(
                 "POST", url, headers, body_bytes, timeout,
-                provider=endpoint.provider or "",
-                base_url=endpoint.base_url,
-                api_key=endpoint.api_key,
+                provider=candidate.provider,
+                base_url=candidate.base_url,
+                api_key=candidate.api_key,
                 configured=configured,
             )
 
@@ -802,26 +845,18 @@ async def _forward_stage_llm(
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 status_code=status_code,
                 response_data=response_data,
-                messages=forward_body.get("messages"),
+                messages=trial_body.get("messages"),
                 stage_index=stage_index,
-                endpoint_id=endpoint.id,
-                endpoint_name=endpoint.name,
-                provider=endpoint.provider or "",
-                model_requested=forward_body.get("model", ""),
+                endpoint_id=candidate.endpoint_id,
+                endpoint_name=candidate.endpoint_name,
+                provider=candidate.provider,
+                model_requested=trial_body.get("model", ""),
                 failover_attempt=idx,
-            )
-
-            if status_code == 200:
-                return response_data, 200
-
-            logger.info(
-                "Map stage failover: endpoint '%s' returned %d, trying next",
-                endpoint.name, status_code,
             )
         except Exception as exc:
             logger.exception(
                 "Map stage failover: endpoint '%s' raised an exception, trying next",
-                endpoint.name,
+                candidate.endpoint_name,
             )
             record_llm_call(
                 body_json,
@@ -829,17 +864,50 @@ async def _forward_stage_llm(
                 latency_ms=(time.monotonic() - started) * 1000.0,
                 status_code=0,
                 response_data=None,
-                messages=forward_body.get("messages"),
+                messages=trial_body.get("messages"),
                 stage_index=stage_index,
-                endpoint_id=endpoint.id,
-                endpoint_name=endpoint.name,
-                provider=endpoint.provider or "",
-                model_requested=forward_body.get("model", ""),
+                endpoint_id=candidate.endpoint_id,
+                endpoint_name=candidate.endpoint_name,
+                provider=candidate.provider,
+                model_requested=trial_body.get("model", ""),
                 failover_attempt=idx,
                 error=f"{type(exc).__name__}: {exc}"[:500],
             )
+            failed.append({
+                "endpoint": candidate.endpoint_name,
+                "model": attempt.model,
+                "error": _note_detail(f"{type(exc).__name__}: {exc}"),
+            })
+            continue
 
-    logger.warning("Map stage failover: all %d endpoint(s) exhausted", len(endpoints))
+        if status_code == 200:
+            if failed:
+                _note_fallback(
+                    body_json,
+                    _fallback_notice(
+                        failed, candidate.endpoint_name, attempt.model, attempt.default_retry, section, named
+                    ),
+                )
+            return response_data, 200
+
+        logger.info(
+            "Map stage failover: endpoint '%s' returned %d, trying next",
+            candidate.endpoint_name, status_code,
+        )
+        reason = _note_detail(error_message(response_data))
+        failed.append({
+            "endpoint": candidate.endpoint_name,
+            "model": attempt.model,
+            "error": f"HTTP {status_code}" + (f": {reason}" if reason else ""),
+        })
+
+    logger.warning(
+        "Map stage failover: all %d attempt(s) on %d endpoint(s) exhausted", len(attempts), len(endpoints)
+    )
+    # Left on the body for the proxy, which turns it into the reply once the
+    # response-side stages have been skipped. Returned as a reply from here,
+    # the text would be verified and captured as though a model wrote it.
+    body_json["_gitv_upstream_failure"] = {"section": section, "failed": list(failed)}
     return ({"error": {"message": "All stage endpoints failed"}}, 503)
 
 
@@ -1410,11 +1478,16 @@ async def run_map_pipeline(
             from app.services.proxy import _run_driver_callable_loop
 
             async def _stage_forward(loop_body_dict: dict[str, Any]):
-                return await _forward_stage_llm(
-                    {**body_json, "messages": loop_body_dict["messages"]},
-                    endpoints, model, timeout,
+                stage_body = {**body_json, "messages": loop_body_dict["messages"]}
+                result = await _forward_stage_llm(
+                    stage_body, endpoints, model, timeout,
                     stage_index=stage_idx, configured=stage_params,
                 )
+                # A tool round forwards a copy; a failure has to reach the
+                # body the proxy reads to become the reply.
+                if stage_body.get("_gitv_upstream_failure"):
+                    body_json["_gitv_upstream_failure"] = stage_body["_gitv_upstream_failure"]
+                return result
 
             loop_result = await _run_driver_callable_loop(
                 body_json, "POST", "", {}, timeout, user_id, request_headers or {},

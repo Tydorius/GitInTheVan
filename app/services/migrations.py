@@ -1664,6 +1664,18 @@ MIGRATIONS: list[tuple[str, str | dict[str, str]]] = [
         ALTER TABLE endpoint_models ADD COLUMN context_window INTEGER DEFAULT 0 NOT NULL;
         """,
     ),
+    (
+        "077_endpoint_failure_behaviour",
+        # 0.55.0: what a call does when it fails on an endpoint. The Default
+        # Model retry is on for every endpoint and only acts when the endpoint
+        # has a Default Model; the failover link stays blank until the user
+        # picks an endpoint. One form serves all three dialects, as in 074.
+        """
+        ALTER TABLE endpoints ADD COLUMN retry_with_default_model BOOLEAN NOT NULL DEFAULT TRUE;
+        ALTER TABLE endpoints ADD COLUMN failover_endpoint_id VARCHAR(36);
+        ALTER TABLE endpoints ADD COLUMN failover_model VARCHAR(128) DEFAULT '' NOT NULL;
+        """,
+    ),
 ]
 
 

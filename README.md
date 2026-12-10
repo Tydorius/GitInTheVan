@@ -938,7 +938,7 @@ Maps are workflow presets that chain multiple LLM stages into a single request. 
 
 Each stage picks its endpoint in this order:
 
-1. **Endpoint Tag** — every enabled endpoint whose Role Tag matches, in priority order, as a failover chain
+1. **Endpoint Tag** — the enabled endpoints whose Role Tag matches, in priority order; each follows its own failover settings
 2. **Endpoint** — a specific endpoint pinned to the stage
 3. The user's default endpoint
 4. The first enabled endpoint
@@ -946,7 +946,9 @@ Each stage picks its endpoint in this order:
 Tagging is what makes a map portable. A stage that asks for a `planner` endpoint
 means the same thing on someone else's install, where a pinned endpoint ID or a
 `model_override` string does not — the importer points their own tags at whatever
-models they run. Tags also give each stage failover for free.
+models they run. When a call fails on an endpoint, the endpoint's own settings
+decide what happens next: a retry with its Default Model, then the endpoint named
+as its failover.
 
 ### Resource Attachments
 

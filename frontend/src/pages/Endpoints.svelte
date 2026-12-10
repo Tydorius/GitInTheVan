@@ -60,7 +60,7 @@
     successTimer = setTimeout(() => { successMsg = '' }, 4000)
   }
 
-  let form: any = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [], context_window: 0 }
+  let form: any = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [], context_window: 0, retry_with_default_model: true, failover_endpoint_id: '', failover_model: '' }
   let showApiKey = false
   let copiedKeyId: string | null = null
   let revealedKeys: Record<string, string> = {}
@@ -147,15 +147,37 @@
   }
 
   function resetForm() {
-    form = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [], context_window: 0 }
+    form = { name: '', base_url: '', api_key: '', api_base_path: '', provider: '', default_model: '', bypass_method: 'none', enabled: true, role_tag: 'default', priority: 1, custom_tag: '', parameters: [], models: [], context_window: 0, retry_with_default_model: true, failover_endpoint_id: '', failover_model: '' }
     editingId = null
   }
 
+  function failoverName(ep: any): string {
+    const target = endpoints.find((e: any) => e.id === ep.failover_endpoint_id)
+    if (!target) return ''
+    return target.name + (target.enabled ? '' : ' (disabled)')
+  }
+
+  // Every other enabled endpoint. The server refuses an endpoint as its own
+  // failover. One that was linked and disabled afterwards stays listed, marked,
+  // so the dialog shows what is stored rather than silently dropping it.
+  $: failoverTargets = endpoints.filter(
+    (e: any) => e.id !== editingId && (e.enabled || e.id === form.failover_endpoint_id)
+  )
+  $: failoverTarget = endpoints.find((e: any) => e.id === form.failover_endpoint_id) || null
+  $: failoverModels = failoverTarget
+    ? [...new Set([failoverTarget.default_model, ...(failoverTarget.models || []).map((m: any) => m.name)].filter(Boolean))]
+    : []
+
   function startEdit(ep: any) {
     editingId = ep.id
+    // A link to an endpoint deleted since resolves to nothing on every call.
+    // Showing it as none, and so clearing it on save, spares the user a
+    // "Not found" on the next save for a link that was already doing nothing.
+    const storedFailoverId = endpoints.some((e: any) => e.id === ep.failover_endpoint_id) ? ep.failover_endpoint_id : ''
     // The list no longer carries the key; editing starts blank and a blank
     // field means "keep the current key" (see handleSubmit).
     form = { name: ep.name, base_url: ep.base_url, api_key: '', api_base_path: ep.api_base_path || '', provider: ep.provider || '', default_model: ep.default_model || '', bypass_method: ep.bypass_method || 'none', enabled: ep.enabled, role_tag: ep.role_tag || 'default', priority: ep.priority || 1, custom_tag: ep.custom_tag || '', context_window: ep.context_window || 0,
+      retry_with_default_model: ep.retry_with_default_model !== false, failover_endpoint_id: storedFailoverId, failover_model: ep.failover_model || '',
       parameters: structuredClone(ep.parameters || []),
       models: (ep.models || []).map((m: any) => ({ name: m.name, description: m.description || '', parameters: structuredClone(m.parameters || []), context_window: m.context_window || 0 })) }
     showForm = true
@@ -312,7 +334,7 @@
           </div>
           <div>Provider: {ep.provider ? providers.find(p => p.value === ep.provider)?.label || ep.provider : 'Custom (passthrough)'}</div>
           <div>Bypass: {ep.bypass_method || 'none'}</div>
-          <div>Role: {ep.role_tag || 'default'}{ep.role_tag === 'custom' && ep.custom_tag ? ` (${ep.custom_tag})` : ''} · Priority: {ep.priority || 1}</div>
+          <div>Role: {ep.role_tag || 'default'}{ep.role_tag === 'custom' && ep.custom_tag ? ` (${ep.custom_tag})` : ''} · Priority: {ep.priority || 1}{failoverName(ep) ? ` · Fails over to: ${failoverName(ep)}` : ''}{ep.retry_with_default_model === false ? ' · No Default Model retry' : ''}</div>
         </div>
 
         <div style="border-top: 1px solid var(--border); padding-top: 12px;">
@@ -541,17 +563,59 @@
             <option value="custom">custom</option>
           </select>
           <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">
-            Endpoints sharing a tag form a failover chain. On any failure the next endpoint in priority order is tried.
+            A tag lets map stages, Passenger calls and verification rules ask for endpoints by role.
+            Endpoints never stand in for one another unless one is named as the other's failover under On failure.
           </p>
         </div>
         <div class="form-group">
-          <label for="ep-priority">Priority <span style="color: var(--text-dim);">(1 = tried first, 2 = second, etc.)</span></label>
+          <label for="ep-priority">Priority <span style="color: var(--text-dim);">(1 = first among endpoints sharing a tag)</span></label>
           <input id="ep-priority" type="number" min="1" bind:value={form.priority} style="width: 80px;" />
         </div>
         {#if form.role_tag === 'custom'}
           <div class="form-group">
             <label for="ep-customtag">Custom Tag Name</label>
             <input id="ep-customtag" autocomplete="off" spellcheck="false" bind:value={form.custom_tag} placeholder="e.g. free-tier" />
+          </div>
+        {/if}
+
+        <div class="form-group">
+          <div style="margin-bottom: 4px; color: var(--text-dim); font-size: 12px;">On failure</div>
+          <label for="ep-retry-default" style="font-weight: normal; display: flex; gap: 8px; align-items: center;">
+            <input id="ep-retry-default" type="checkbox" bind:checked={form.retry_with_default_model} style="width: auto;" />
+            Also try the Default Model
+          </label>
+          <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">
+            When a call fails on this endpoint, try it once more with the Default Model above.
+            Nothing is added when the request already used it. The reply carries a note naming the model that failed.
+          </p>
+        </div>
+        <div class="form-group">
+          <label for="ep-failover">Failover endpoint</label>
+          <select id="ep-failover" bind:value={form.failover_endpoint_id} onchange={() => { if (!form.failover_endpoint_id) form.failover_model = '' }}>
+            <option value="">None</option>
+            {#each failoverTargets as e (e.id)}
+              <option value={e.id}>{e.name}{e.enabled ? '' : ' (disabled)'}</option>
+            {/each}
+          </select>
+          <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">
+            Where a call goes when this endpoint cannot answer it. That endpoint follows its own On failure settings,
+            and may name a failover of its own. With none, a call that fails here ends the request: the failure is
+            returned to the chat as a GitV note saying which model failed and why.
+          </p>
+        </div>
+        {#if form.failover_endpoint_id}
+          <div class="form-group">
+            <label for="ep-failover-model">Model to use on the failover endpoint</label>
+            <ModelSelect
+              id="ep-failover-model"
+              bind:value={form.failover_model}
+              models={failoverModels}
+              emptyLabel="Blank: the model the request named"
+              placeholder="e.g. gemma-4-31b"
+            />
+            <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">
+              Blank sends the model the request named, or that endpoint's Default Model when it named none.
+            </p>
           </div>
         {/if}
         <div class="form-group">

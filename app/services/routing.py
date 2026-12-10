@@ -48,6 +48,18 @@ class FailoverEndpoint:
     # actually sent, which is only known when the budget is computed.
     context_window: int = 0
     model_context_windows: dict[str, int] = field(default_factory=dict)
+    # What a failed call does on this endpoint. `retry_with_default_model`
+    # tries it once more with `default_model`. `failover_endpoint_id` names the
+    # endpoint that takes over, sent with `failover_model` when it names one;
+    # the chain is already in link order, so `attempts_for` reads the model off
+    # the endpoint that hands over.
+    retry_with_default_model: bool = True
+    failover_endpoint_id: str = ""
+    failover_model: str = ""
+    # The endpoint's Default Model, whatever `model` a caller passed: a judge
+    # call overrides `model` with its own, and its Default Model retry still
+    # means this one.
+    default_model: str = ""
 
     def params_for_model(self, model: str) -> list[ParamDef]:
         """The curated model entry's parameters, or none if it is not listed.
@@ -71,6 +83,38 @@ def requested_model(body_json: dict[str, Any]) -> str:
     """
     named = body_json.get("_gitv_client_model")
     return named if named is not None else body_json.get("model") or ""
+
+
+@dataclass
+class Attempt:
+    """One try on one endpoint with one model, as `attempts_for` orders them."""
+
+    candidate: FailoverEndpoint
+    model: str
+    # True when this try is the endpoint's Default Model standing in for a
+    # model that failed, which the player is told about.
+    default_retry: bool = False
+
+
+def attempts_for(chain: list[FailoverEndpoint], named: str = "") -> list[Attempt]:
+    """Every attempt a failed call on `chain` may make, in order.
+
+    On each endpoint: the model the endpoint handing over to it specified,
+    else the model the call named (`named`), else the endpoint's own Default
+    Model. The Default Model follows once more when the endpoint asks for it
+    and it is not the model just tried -- `retry_with_default_model`, the
+    endpoint's own "on failure" setting, honoured wherever the endpoint is
+    used. The endpoint linked as its failover comes next. `chain` is in link
+    order with each endpoint once, as `_build_failover_chain` leaves it.
+    """
+    attempts: list[Attempt] = []
+    for idx, candidate in enumerate(chain):
+        handed_over = chain[idx - 1].failover_model if idx > 0 else ""
+        first = handed_over or named or candidate.model
+        attempts.append(Attempt(candidate, first))
+        if candidate.retry_with_default_model and candidate.default_model and candidate.default_model != first:
+            attempts.append(Attempt(candidate, candidate.default_model, default_retry=True))
+    return attempts
 
 
 @dataclass
@@ -114,52 +158,45 @@ def _routing_result_from_primary(
     )
 
 
+async def with_failover_links(
+    db: AsyncSession, endpoints: list[Endpoint], user_id: str
+) -> list[Endpoint]:
+    """`endpoints` in their order, each followed by the endpoint it links to as
+    its failover, and so on, with every endpoint once.
+
+    Nothing moves between endpoints unless the user linked them: one set up
+    for writing must not answer for one set up for judging. A link to another
+    user's endpoint, a disabled one or a deleted one resolves to nothing, and
+    that link ends there."""
+    ordered: list[Endpoint] = []
+    seen: set[str] = set()
+    for start in endpoints:
+        current: Endpoint | None = start
+        while current is not None and current.id not in seen:
+            link = current.failover_endpoint_id or ""
+            ordered.append(current)
+            seen.add(current.id)
+            current = None
+            if link and link not in seen:
+                result = await db.execute(
+                    select(Endpoint).where(
+                        Endpoint.id == link,
+                        Endpoint.user_id == user_id,
+                        Endpoint.enabled.is_(True),
+                    )
+                )
+                current = result.scalar_one_or_none()
+    return ordered
+
+
 async def _build_failover_chain(
     db: AsyncSession, primary: Endpoint, user_id: str
 ) -> list[FailoverEndpoint]:
-    """Build the ordered failover chain for a primary endpoint.
+    """Build the ordered chain for a primary endpoint.
 
-    The primary is first; then every other enabled endpoint for the user that
-    shares the primary's role_tag, ordered by priority ascending then created_at.
-    The primary's own tag-mates are included so a tagged-primary setup (e.g.
-    two endpoints both tagged 'driver') failover correctly. The DB session is
-    used only here — callers close it before any upstream call."""
-    tag = primary.role_tag or "default"
-    custom_tag = (getattr(primary, "custom_tag", "") or "").strip()
-    if tag == "custom" and custom_tag:
-        where_clauses = (
-            Endpoint.user_id == user_id,
-            Endpoint.enabled.is_(True),
-            Endpoint.role_tag == "custom",
-            Endpoint.custom_tag == primary.custom_tag,
-        )
-    else:
-        where_clauses = (
-            Endpoint.user_id == user_id,
-            Endpoint.enabled.is_(True),
-            Endpoint.role_tag == tag,
-        )
-    result = await db.execute(
-        select(Endpoint)
-        .where(*where_clauses)
-        .order_by(Endpoint.priority, Endpoint.created_at)
-    )
-    tagged = list(result.scalars().all())
-
-    chain: list[FailoverEndpoint] = []
-    seen_ids: set[str] = set()
-
-    # Primary first (preserves the exact endpoint routing resolved to).
-    chain.append(_endpoint_to_candidate(primary))
-    seen_ids.add(primary.id)
-
-    # Then tag-mates not already included.
-    for ep in tagged:
-        if ep.id not in seen_ids:
-            chain.append(_endpoint_to_candidate(ep))
-            seen_ids.add(ep.id)
-
-    return chain
+    The primary first, then each endpoint its failover link names. The DB
+    session is used only here -- callers close it before any upstream call."""
+    return [_endpoint_to_candidate(ep) for ep in await with_failover_links(db, [primary], user_id)]
 
 
 def endpoint_parameters(ep: Endpoint) -> list[ParamDef]:
@@ -213,6 +250,10 @@ def _endpoint_to_candidate(ep: Endpoint, model: str = "") -> FailoverEndpoint:
         model_parameters=model_parameter_map(ep),
         context_window=ep.context_window or 0,
         model_context_windows=model_context_windows(ep),
+        retry_with_default_model=bool(ep.retry_with_default_model),
+        failover_endpoint_id=ep.failover_endpoint_id or "",
+        failover_model=ep.failover_model or "",
+        default_model=ep.default_model or "",
     )
 
 

@@ -367,7 +367,7 @@
         <div class="form-group">
           <label>Endpoint Tag (takes priority over Endpoint)</label>
           <input bind:value={stage.endpoint_tag} placeholder="e.g. planner — blank to use the Endpoint above" />
-          <div style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">Routes this stage to any endpoint carrying this tag, with failover. Lets a shared map name the role a stage needs instead of pinning one endpoint.</div>
+          <div style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">Routes this stage to the endpoints carrying this tag, in priority order; each follows its own On failure settings. Lets a shared map name the role a stage needs instead of pinning one endpoint.</div>
         </div>
       </div>
 

@@ -86,6 +86,9 @@ from app.services.upstream import (
     extract_response_text as extract_response_text,
 )
 from app.services.upstream import (
+    failure_reply as failure_reply,
+)
+from app.services.upstream import (
     forward_llm_chain as forward_llm_chain,
 )
 from app.services.upstream import (
@@ -1008,6 +1011,10 @@ async def _forward_request_impl(
                 flush_metrics=True,
             )
 
+            # A stage whose every attempt failed becomes the reply here, as the
+            # main reply does on the other exits.
+            response_data, map_status = failure_reply(response_data, map_status, body_json)
+
             if map_status == 200 and stream:
                 ux_settings = await _load_ux_settings(user_id)
                 return _convert_to_sse(
@@ -1476,6 +1483,7 @@ async def _run_driver_callable_loop(
     forward=None,
     tool_only_ids: set[str] | None = None,
     stage_index: int | None = None,
+    path: str = "",
 ) -> tuple[dict[str, Any], int] | None:
     """Run the Driver-Callable tool loop.
 
@@ -1489,6 +1497,7 @@ async def _run_driver_callable_loop(
     calls. ``tool_only_ids`` restricts which cantrips are offered as tools
     (a map stage offers only its own). ``stage_index`` attributes Passenger
     LLM calls made by tool cantrips to the map stage running the loop.
+    ``path`` lets the default forwarder take the driver's failover chain.
     """
     if not body_json.get("_gitv_driver_callable"):
         return None
@@ -1565,8 +1574,18 @@ async def _run_driver_callable_loop(
         )
 
     if forward is None:
+        failover_chain = body_json.get("_gitv_failover_chain") or []
+
         async def forward(loop_body_dict: dict[str, Any]) -> tuple[dict[str, Any], int]:
             body_bytes = json.dumps(loop_body_dict).encode()
+            if failover_chain and path:
+                # A tool round is a main-path call like the one before it: it
+                # takes the chain, so a round that fails gets its endpoint's
+                # on-failure attempts instead of ending the request. The chain
+                # function records the call.
+                return await _forward_with_failover(
+                    body_json, failover_chain, method, path, headers, timeout, body_bytes,
+                )
             started = time.monotonic()
             response_data, status_code = await _do_forward(
                 method, url, headers, body_bytes, timeout,
@@ -1663,7 +1682,7 @@ async def _forward_non_streaming_verified(
     if body_json.get("_gitv_driver_callable") and user_id:
         try:
             loop_result = await _run_driver_callable_loop(
-                body_json, method, url, headers, timeout, user_id, request_headers,
+                body_json, method, url, headers, timeout, user_id, request_headers, path=path,
             )
             if loop_result is not None:
                 response_data, status_code = loop_result
@@ -1679,6 +1698,7 @@ async def _forward_non_streaming_verified(
                     timeout=timeout,
                     path=path,
                 )
+                response_data, status_code = failure_reply(response_data, status_code, body_json)
                 return JSONResponse(status_code=status_code, content=response_data)
         except Exception:
             logger.exception("Driver-callable loop failed, falling through to normal forward")
@@ -1728,6 +1748,7 @@ async def _forward_non_streaming_verified(
         timeout=timeout,
         path=path,
     )
+    response_data, status_code = failure_reply(response_data, status_code, body_json)
     return JSONResponse(status_code=status_code, content=response_data)
 
 
@@ -2002,4 +2023,16 @@ async def _forward_streaming_with_memory(
         save_debug=True,
         flush_metrics=True,
     )
+    # A request whose every attempt failed becomes a reply after the response
+    # stages have been skipped, then re-emitted as SSE like any other.
+    response_data, status_code = failure_reply(response_data, status_code, body_json)
+    if status_code == 200:
+        ux_settings = await _load_ux_settings(user_id)
+        return _convert_to_sse(
+            JSONResponse(status_code=200, content=response_data),
+            body_json.get("model", ""),
+            gitv_status=ux_settings.get("gitv_status", False),
+            simulated_speed=ux_settings.get("simulated_streaming_speed", 0),
+            preserve_thinking=ux_settings.get("preserve_thinking", True),
+        )
     return JSONResponse(status_code=status_code, content=response_data)

@@ -11,6 +11,7 @@ from app.database import get_db
 from app.dependencies import get_current_user
 from app.models.endpoint import Endpoint, EndpointModel
 from app.models.user import User
+from app.routers._helpers import assert_owned_endpoint_id
 from app.services.llm_params import ParameterDef, params_from_api, params_to_api
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,28 @@ def _in_context_window_range(v: int) -> int:
     if v < 0 or v > MAX_CONTEXT_WINDOW:
         raise ValueError(f"Context window must be between 0 and {MAX_CONTEXT_WINDOW:,} tokens")
     return v
+
+
+def _in_model_name_length(v: str) -> str:
+    v = (v or "").strip()
+    if len(v) > 128:
+        raise ValueError("Model name exceeds 128 characters")
+    return v
+
+
+async def _failover_link(
+    db: AsyncSession, user_id: str, endpoint_id: str | None, own_id: str = ""
+) -> str | None:
+    """The failover link as it is stored: None when blank, else one of the
+    user's own endpoints. An endpoint cannot be its own failover."""
+    if not endpoint_id:
+        return None
+    if own_id and endpoint_id == own_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="An endpoint cannot be its own failover",
+        )
+    return await assert_owned_endpoint_id(db, endpoint_id, user_id)
 
 
 class EndpointModelInput(BaseModel):
@@ -81,6 +104,9 @@ class EndpointCreate(BaseModel):
     parameters: list[ParameterDef] = Field(default_factory=list)
     models: list[EndpointModelInput] = Field(default_factory=list)
     context_window: int = 0
+    retry_with_default_model: bool = True
+    failover_endpoint_id: str | None = None
+    failover_model: str = ""
 
     @field_validator("base_url")
     @classmethod
@@ -91,6 +117,11 @@ class EndpointCreate(BaseModel):
     @classmethod
     def check_context_window(cls, v: int) -> int:
         return _in_context_window_range(v)
+
+    @field_validator("failover_model")
+    @classmethod
+    def check_failover_model(cls, v: str) -> str:
+        return _in_model_name_length(v)
 
 
 class EndpointUpdate(BaseModel):
@@ -108,6 +139,9 @@ class EndpointUpdate(BaseModel):
     parameters: list[ParameterDef] | None = None
     models: list[EndpointModelInput] | None = None
     context_window: int | None = None
+    retry_with_default_model: bool | None = None
+    failover_endpoint_id: str | None = None
+    failover_model: str | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -118,6 +152,11 @@ class EndpointUpdate(BaseModel):
     @classmethod
     def check_context_window(cls, v: int | None) -> int | None:
         return None if v is None else _in_context_window_range(v)
+
+    @field_validator("failover_model")
+    @classmethod
+    def check_failover_model(cls, v: str | None) -> str | None:
+        return None if v is None else _in_model_name_length(v)
 
 
 class EndpointResponse(BaseModel):
@@ -138,6 +177,9 @@ class EndpointResponse(BaseModel):
     parameters: list[ParameterDef]
     context_window: int
     models: list[EndpointModelResponse]
+    retry_with_default_model: bool
+    failover_endpoint_id: str | None
+    failover_model: str
 
 
 class EndpointListResponse(BaseModel):
@@ -160,6 +202,9 @@ def _endpoint_to_response(e: Endpoint) -> EndpointResponse:
         custom_tag=e.custom_tag,
         parameters=params_to_api(e.parameters_json),
         context_window=e.context_window or 0,
+        retry_with_default_model=bool(e.retry_with_default_model),
+        failover_endpoint_id=e.failover_endpoint_id,
+        failover_model=e.failover_model or "",
         models=[
             EndpointModelResponse(
                 id=m.id,
@@ -225,6 +270,7 @@ async def create_endpoint(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ):
+    failover_id = await _failover_link(db, current_user.id, req.failover_endpoint_id)
     endpoint = Endpoint(
         user_id=current_user.id,
         name=req.name,
@@ -240,6 +286,9 @@ async def create_endpoint(
         custom_tag=req.custom_tag,
         parameters_json=params_from_api(req.parameters, "endpoint parameters"),
         context_window=req.context_window,
+        retry_with_default_model=req.retry_with_default_model,
+        failover_endpoint_id=failover_id,
+        failover_model=req.failover_model,
     )
     db.add(endpoint)
     await db.flush()
@@ -296,6 +345,15 @@ async def update_endpoint(
         endpoint.parameters_json = params_from_api(req.parameters, "endpoint parameters")
     if req.context_window is not None:
         endpoint.context_window = req.context_window
+    if req.retry_with_default_model is not None:
+        endpoint.retry_with_default_model = req.retry_with_default_model
+    # An omitted or null link leaves the stored one alone; an empty string clears it.
+    if req.failover_endpoint_id is not None:
+        endpoint.failover_endpoint_id = await _failover_link(
+            db, current_user.id, req.failover_endpoint_id, own_id=endpoint.id
+        )
+    if req.failover_model is not None:
+        endpoint.failover_model = req.failover_model
     if req.models is not None:
         # Assign through the relationship rather than deleting the rows
         # individually: the collection is eagerly loaded here, and a row that is
@@ -364,6 +422,9 @@ async def duplicate_endpoint(
         custom_tag=source.custom_tag,
         parameters_json=source.parameters_json,
         context_window=source.context_window,
+        retry_with_default_model=source.retry_with_default_model,
+        failover_endpoint_id=source.failover_endpoint_id,
+        failover_model=source.failover_model,
     )
     db.add(copy)
     await db.flush()

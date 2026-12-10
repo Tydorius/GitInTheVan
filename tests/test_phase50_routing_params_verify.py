@@ -113,7 +113,10 @@ async def test_resolve_endpoints_by_tag_custom_and_cross_user_isolation():
 
 
 @pytest.mark.asyncio
-async def test_build_failover_chain_isolates_custom_tags():
+async def test_build_failover_chain_follows_links_not_tags():
+    """Since 0.55.0 a chain is what the user linked. A tag still selects the
+    endpoints a map stage or a Passenger call may start on (the test above);
+    it no longer makes them stand in for one another."""
     async with TestSessionLocal() as db:
         alice = await _seed_user(db, "alice_failover")
 
@@ -132,20 +135,22 @@ async def test_build_failover_chain_isolates_custom_tags():
         ep_driver_2 = _make_endpoint(
             alice.id, "Driver 2", role_tag="driver", priority=2
         )
+        # Only one link exists: the primary of the custom tag names its backup.
+        ep_local_1.failover_endpoint_id = ep_local_2.id
         db.add_all([ep_local_1, ep_local_2, ep_cheap, ep_driver_1, ep_driver_2])
         await db.commit()
 
-        # "custom"/"local" chains only with other "custom"/"local" endpoints
+        # The link is followed whatever the two endpoints are tagged
         local_chain = await _build_failover_chain(db, ep_local_1, alice.id)
         assert [c.endpoint_name for c in local_chain] == ["Local Primary", "Local Backup"]
 
-        # "custom"/"cheap" is isolated from "custom"/"local"
+        # "custom"/"cheap" is linked to nothing
         cheap_chain = await _build_failover_chain(db, ep_cheap, alice.id)
         assert [c.endpoint_name for c in cheap_chain] == ["Cheap Ep"]
 
-        # Preset tag failover continues to chain same-role_tag endpoints
+        # Two endpoints sharing the preset "driver" tag are not a chain
         driver_chain = await _build_failover_chain(db, ep_driver_1, alice.id)
-        assert [c.endpoint_name for c in driver_chain] == ["Driver 1", "Driver 2"]
+        assert [c.endpoint_name for c in driver_chain] == ["Driver 1"]
 
 
 @pytest.mark.asyncio

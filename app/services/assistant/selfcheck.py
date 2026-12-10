@@ -1092,6 +1092,57 @@ async def _lint_configuration(ctx: Any, args: dict[str, Any]) -> list[CheckResul
     return results
 
 
+def _on_failure_results(endpoints: list[Any]) -> list[CheckResult]:
+    """One line per endpoint for what a failed call does on it.
+
+    A link to an endpoint that has been disabled or deleted resolves to
+    nothing on every call, so it is the one finding that does not pass."""
+    by_id = {e.id: e for e in endpoints}
+    results: list[CheckResult] = []
+    for e in sorted(endpoints, key=lambda e: (e.priority, e.name)):
+        retry = bool(e.retry_with_default_model)
+        if not retry:
+            first = "no retry with the Default Model"
+        elif e.default_model:
+            first = f"retries with Default Model '{e.default_model}'"
+        else:
+            first = "has no Default Model to retry with"
+
+        link_ok = True
+        target = by_id.get(e.failover_endpoint_id or "")
+        if not e.failover_endpoint_id:
+            second = "no failover endpoint"
+        elif target is None:
+            link_ok = False
+            second = "names a deleted endpoint as its failover"
+        elif not target.enabled:
+            link_ok = False
+            second = f"fails over to the disabled endpoint '{target.name}'"
+        else:
+            second = f"fails over to '{target.name}'"
+            if e.failover_model:
+                second += f" with model '{e.failover_model}'"
+
+        results.append(
+            CheckResult(
+                name=f"on failure: {e.name}",
+                passed=link_ok,
+                message=f"{first}, {second}",
+                detail=json.dumps(
+                    {
+                        "name": e.name,
+                        "enabled": bool(e.enabled),
+                        "retry_with_default_model": retry,
+                        "default_model": e.default_model or "",
+                        "failover_endpoint_id": e.failover_endpoint_id,
+                        "failover_model": e.failover_model or "",
+                    }
+                ),
+            )
+        )
+    return results
+
+
 # ---------------------------------------------------------------------------
 # report_routing
 # ---------------------------------------------------------------------------
@@ -1108,15 +1159,18 @@ async def _report_routing(ctx: Any, args: dict[str, Any]) -> list[CheckResult]:
         tags = sorted({e.role_tag or "default" for e in endpoints})
 
         if not tags:
-            results.append(CheckResult("failover chains", True, "No endpoints configured"))
+            results.append(CheckResult("tags", True, "No endpoints configured"))
 
+        # A tag names the endpoints a stage or a call may start on. It is not
+        # a failover chain: what a failure does is each endpoint's own
+        # setting, reported below.
         for tag in tags:
-            chain = await resolve_endpoints_by_tag(db, ctx.user_id, tag)
+            group = await resolve_endpoints_by_tag(db, ctx.user_id, tag)
             results.append(
                 CheckResult(
-                    name=f"failover chain: {tag}",
-                    passed=bool(chain),
-                    message=(f"{len(chain)} endpoint(s) in priority order" if chain else "No enabled endpoint for this tag"),
+                    name=f"tag: {tag}",
+                    passed=bool(group),
+                    message=(f"{len(group)} endpoint(s) in priority order" if group else "No enabled endpoint for this tag"),
                     detail=json.dumps(
                         [
                             {
@@ -1126,11 +1180,13 @@ async def _report_routing(ctx: Any, args: dict[str, Any]) -> list[CheckResult]:
                                 "priority": e.priority,
                                 "api_key_set": bool(e.api_key),
                             }
-                            for e in chain
+                            for e in group
                         ]
                     ),
                 )
             )
+
+        results.extend(_on_failure_results(endpoints))
 
         default_ep = await _resolve_default_endpoint(db, ctx.user_id)
         results.append(
@@ -1566,7 +1622,7 @@ _CATALOGUE: tuple[tuple[str, str, str], ...] = (
     ("dry_run_lorebook", "read", "Which lorebook entries would fire for sample text, in order, with skip reasons."),
     ("explain_parameters", "read", "The resolved LLM parameters for one scope and which layer won each one."),
     ("lint_configuration", "read", "Dead references, dropped parameters, and a safety/sanitization re-scan."),
-    ("report_routing", "read", "The failover chain per role tag and what each API key routes to."),
+    ("report_routing", "read", "Endpoints per role tag, each endpoint's On failure settings, and what each API key routes to."),
     ("run_sandbox_smoke", "read", "A trivial script and the user's active cantrips through the real sandbox."),
     ("probe_endpoint", "external_cost", "A live 1-token request to an endpoint plus a model-list comparison."),
     ("probe_judge", "external_cost", "A violating and a clean probe through the configured verification judge."),

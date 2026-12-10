@@ -32,12 +32,16 @@ OK = {"id": "chatcmpl-dm", "choices": [{"index": 0, "message": {"role": "assista
 
 def _candidate(name: str, default_model: str, **extra: Any) -> FailoverEndpoint:
     """A chain entry as routing builds it: no model is chosen for the call,
-    so `model` is the endpoint's Default Model."""
+    so `model` is the endpoint's Default Model. The Default Model retry is
+    off so that only the model-sending rule is under test here; the retry
+    has its own tests (tests/test_failover.py)."""
     return FailoverEndpoint(
         endpoint_id=f"ep-{name}",
         endpoint_name=name,
         base_url=f"https://{name.lower()}.test",
         model=default_model,
+        default_model=default_model,
+        retry_with_default_model=False,
         **extra,
     )
 
@@ -159,17 +163,22 @@ class TestAMapStageSCuratedEntry:
 @pytest.mark.asyncio
 class TestOnTheProxyPath:
     """Real endpoint rows, real routing, the real transport against a mocked
-    wire: endpoint Alpha (Default Model alpha) fails and Beta (beta) takes over."""
+    wire: endpoint Alpha (Default Model alpha) fails and Beta (beta) takes
+    over, because Alpha links to it. Both have the Default Model retry off,
+    so the only model each is sent is the one this file is about."""
 
     async def _key_on_alpha(self, client) -> str:
         ids = []
         for name, url, priority in (("Alpha", URL_A, 1), ("Beta", URL_B, 2)):
             resp = await client.post("/api/endpoints", json={
                 "name": name, "base_url": url, "api_key": "sk-local", "priority": priority,
-                "default_model": name.lower(),
+                "default_model": name.lower(), "retry_with_default_model": False,
             })
             assert resp.status_code == 201, resp.text
             ids.append(resp.json()["id"])
+        # Since 0.55.0 an endpoint hands over only to the endpoint its user linked.
+        linked = await client.put(f"/api/endpoints/{ids[0]}", json={"failover_endpoint_id": ids[1]})
+        assert linked.status_code == 200, linked.text
         key = await client.post("/api/api-keys", json={"label": "test", "endpoint_id": ids[0]})
         assert key.status_code == 201, key.text
         return key.json()["api_key"]

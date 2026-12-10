@@ -427,11 +427,56 @@ class TestReportRouting:
         blob = json.dumps(outcome)
         assert secret not in blob
 
-        chains = _find(outcome, "failover chain")
-        assert chains and chains[0]["passed"] is True
-        detail = json.loads(chains[0]["detail"])
+        tags = _find(outcome, "tag: ")
+        assert tags and tags[0]["passed"] is True
+        detail = json.loads(tags[0]["detail"])
         assert detail[0]["api_key_set"] is True
         assert "api_key" not in detail[0]
+
+        on_failure = _find(outcome, "on failure: Route")
+        assert on_failure[0]["message"] == "has no Default Model to retry with, no failover endpoint"
+        assert json.loads(on_failure[0]["detail"])["failover_endpoint_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_reports_what_each_endpoint_does_on_failure(self, admin_client):
+        """A tag is not a failover chain since 0.55.0; what a failure does is
+        the endpoint's own setting, and a link to nothing is a finding."""
+        client, token, _ = admin_client
+        first = (await client.post("/api/endpoints", json={
+            "name": "First", "base_url": "https://first.test", "api_key": "sk-f",
+            "default_model": "first-default",
+        })).json()
+        second = (await client.post("/api/endpoints", json={
+            "name": "Second", "base_url": "https://second.test", "api_key": "sk-s",
+        })).json()
+        gone = (await client.post("/api/endpoints", json={
+            "name": "Gone", "base_url": "https://gone.test", "api_key": "sk-g",
+        })).json()
+        linked = await client.put(f"/api/endpoints/{first['id']}", json={
+            "failover_endpoint_id": second["id"], "failover_model": "second-model",
+        })
+        assert linked.status_code == 200, linked.text
+        dangling = await client.put(f"/api/endpoints/{second['id']}", json={
+            "failover_endpoint_id": gone["id"], "retry_with_default_model": False,
+        })
+        assert dangling.status_code == 200, dangling.text
+        deleted = await client.delete(f"/api/endpoints/{gone['id']}")
+        assert deleted.status_code == 204, deleted.text
+
+        ctx = await _ctx(client, token)
+        outcome = _ok(await execute(ctx, TOOLS["report_routing"], {}))
+        by_name = {r["name"]: r for r in _find(outcome, "on failure: ")}
+
+        assert by_name["on failure: First"]["passed"] is True
+        assert by_name["on failure: First"]["message"] == (
+            "retries with Default Model 'first-default', "
+            "fails over to 'Second' with model 'second-model'"
+        )
+        assert by_name["on failure: Second"]["passed"] is False
+        assert by_name["on failure: Second"]["message"] == (
+            "no retry with the Default Model, names a deleted endpoint as its failover"
+        )
+        assert json.loads(by_name["on failure: First"]["detail"])["failover_endpoint_id"] == second["id"]
 
     @pytest.mark.asyncio
     async def test_reports_api_key_label_routing(self, admin_client):

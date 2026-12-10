@@ -40,6 +40,15 @@ class Endpoint(Base):
     )
     # The context window of this endpoint's models, in tokens; 0 = not set.
     context_window: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # What a call does when it fails on this endpoint. The Default Model retry
+    # tries the endpoint once more with its own Default Model; the failover link
+    # hands the call to another of the user's endpoints, sent with
+    # `failover_model` when it names one. A blank link ends the request.
+    retry_with_default_model: Mapped[bool] = mapped_column(
+        Boolean, default=True, nullable=False, server_default="1"
+    )
+    failover_endpoint_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    failover_model: Mapped[str] = mapped_column(String(128), nullable=False, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
     )

@@ -486,7 +486,7 @@ class TestAdvisoryLock:
 
     async def test_migration_count(self):
         """Sanity check: verify we have the expected number of migrations."""
-        assert len(MIGRATIONS) == 76  # 076_context_window_per_endpoint (0.54.0)
+        assert len(MIGRATIONS) == 77  # 077_endpoint_failure_behaviour (0.55.0)
 
     async def test_all_migrations_have_unique_names(self):
         names = [name for name, _ in MIGRATIONS]

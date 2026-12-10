@@ -192,9 +192,15 @@ class PassengerHandler:
 
         last_error = "chain_failed"
         summary = ""
-        for attempt, candidate in enumerate(chain):
+        from app.services.routing import attempts_for
+
+        # The model the script named, then what each endpoint allows on
+        # failure -- its Default Model, the endpoint it links to -- the same
+        # attempts any other call on that endpoint makes.
+        for attempt_no, attempt in enumerate(attempts_for(chain, model)):
+            candidate = attempt.candidate
             started = time.monotonic()
-            call_model = model or candidate.model or "gpt-4"
+            call_model = attempt.model or "gpt-4"
             configured = self._layers(candidate, call_model)
             url = _build_upstream_url(
                 candidate.base_url, "/v1/chat/completions", candidate.api_base_path or ""
@@ -242,11 +248,11 @@ class PassengerHandler:
                             endpoint_name=candidate.endpoint_name,
                             provider=candidate.provider or "",
                             model_requested=call_model,
-                            failover_attempt=attempt,
+                            failover_attempt=attempt_no,
                         )
                         summary = (
                             f"'{candidate.endpoint_name}' on {call_model}"
-                            + (f" after {attempt} failover(s)" if attempt else "")
+                            + (f" after {attempt_no} failover(s)" if attempt_no else "")
                             + f", {len(content)} chars"
                         )
                         return content, summary
@@ -271,7 +277,7 @@ class PassengerHandler:
                 endpoint_name=candidate.endpoint_name,
                 provider=candidate.provider or "",
                 model_requested=call_model,
-                failover_attempt=attempt,
+                failover_attempt=attempt_no,
                 error=error,
             )
 
@@ -302,12 +308,17 @@ async def _resolve_chain(
         _endpoint_to_candidate,
         _resolve_default_endpoint,
         resolve_endpoints_by_tag,
+        with_failover_links,
     )
 
     if tag:
         tagged = await resolve_endpoints_by_tag(db, user_id, tag)
         if tagged:
-            return [_endpoint_to_candidate(ep) for ep in tagged]
+            # Each match, followed by the endpoint it links to as its failover.
+            return [
+                _endpoint_to_candidate(ep)
+                for ep in await with_failover_links(db, tagged, user_id)
+            ]
         if body_json is not None:
             from app.services.debug import debug_capture
 

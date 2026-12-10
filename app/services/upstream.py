@@ -5,6 +5,7 @@ import logging
 import re
 import sys
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -12,7 +13,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
 from app.services.llm_params import RESERVED_NAMES, ParamDef, apply_to_body, resolve
-from app.services.routing import FailoverEndpoint, requested_model
+from app.services.routing import FailoverEndpoint, attempts_for, requested_model
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +397,101 @@ def _note_detail(text: str, limit: int = 200) -> str:
     return flat if len(flat) <= limit else flat[:limit].rstrip() + "…"
 
 
+def _notice_text(text: str) -> str:
+    """A note's text with its square brackets replaced.
+
+    GitV notes are stripped from the history the client resends, up to the
+    first `]` (`command_tags.GITV_NOTICE_PATTERN`). A bracket in a
+    provider's reason or an endpoint's name would end the note early and
+    leave the rest in the history, where the next request sends it to the
+    model. A reason is text an upstream controls.
+    """
+    return text.replace("[", "(").replace("]", ")")
+
+
+def _what_failed(attempts: list[dict[str, str]]) -> str:
+    """"model 'x' failed on endpoint 'y' (why)" for each failed attempt, in order."""
+    return "; ".join(
+        f"model '{a['model']}' failed on endpoint '{a['endpoint']}' ({a['error']})"
+        if a.get("model")
+        else f"endpoint '{a['endpoint']}' failed ({a['error']})"
+        for a in attempts
+    )
+
+
+def _fallback_notice(
+    failed: list[dict[str, str]], landed_on: str, model: str, default_retry: bool, section: str,
+    named: str = "",
+) -> str:
+    """What failed, then what answered in its place, then where.
+
+    The shape the maintainer asked for: "'model-id' failed, fell back to
+    default model 'default-model-id' for 'specific section'". A failover
+    endpoint names the model it answered with when that is not `named`, the
+    model the call itself asked for.
+    """
+    landed = f"default model '{model}'" if default_retry else f"endpoint '{landed_on}'"
+    if not default_retry and model and model != named:
+        landed += f" with model '{model}'"
+    return f"{_what_failed(failed)}; fell back to {landed} for {section}"
+
+
+def _note_fallback(body_json: dict[str, Any], notice: str) -> None:
+    """Queue the notice for the reply and put the fallback on the Debug timeline.
+
+    Every call that walks a chain queues its own, and a tool loop forwards
+    once per round; the player is told of the same fallback once."""
+    from app.services.debug import debug_capture_response
+    from app.services.lexicon import build_notice
+
+    pending = body_json.setdefault("_gitv_pending_notices", [])
+    stamped = build_notice(_notice_text(notice))
+    if stamped not in pending:
+        pending.append(stamped)
+    debug_capture_response(body_json, "endpoint_fallback", "Endpoint Fallback", detail=notice)
+
+
+def failure_reply(
+    response_data: dict[str, Any], status_code: int, body_json: dict[str, Any]
+) -> tuple[dict[str, Any], int]:
+    """A request whose every attempt failed gets the failure as its reply.
+
+    A chat client shows an HTTP error as a generic failure of its own; which
+    model failed where, and why, is what the player needs to see. The reply
+    carries the GitV notice marker, so it is stripped from later requests and
+    never reaches a model. Anything that is not such a failure passes through.
+    """
+    failure = body_json.pop("_gitv_upstream_failure", None)
+    if status_code == 200 or not failure:
+        return response_data, status_code
+    from app.services.debug import debug_capture_response
+    from app.services.lexicon import build_notice
+
+    section = failure.get("section") or "the request"
+    failed_text = _what_failed(failure.get("failed") or [])
+    text = f"{section[0:1].upper()}{section[1:]} failed: {failed_text}"
+    content = build_notice(_notice_text(text))
+    debug_capture_response(
+        body_json, "upstream_failure", "Upstream Failure",
+        content_after=content,
+        detail=text,
+        metadata={"attempts": failure.get("failed") or []},
+    )
+    return (
+        {
+            "id": f"chatcmpl-gitv-{uuid.uuid4().hex[:24]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": body_json.get("model") or "",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        },
+        200,
+    )
+
+
 async def forward_llm_chain(
     body_json: dict[str, Any],
     chain: list[FailoverEndpoint],
@@ -409,6 +505,7 @@ async def forward_llm_chain(
     stage_index: int | None = None,
     rule_id: str | None = None,
     update_body_meta: bool = True,
+    section: str = "the main reply",
 ) -> tuple[dict[str, Any], int]:
     """Forward a request through a failover chain of ``FailoverEndpoint`` candidates.
 
@@ -419,9 +516,18 @@ async def forward_llm_chain(
 
     It carries a client's own request, so the model that request named is the
     model sent. A candidate's ``model`` is its endpoint's Default Model and is
-    sent only when the request names none.
+    sent only when the request names none. Which attempts a failure may go on
+    to -- the Default Model, the endpoint linked as its failover -- is
+    ``attempts_for``, the same list every caller of an endpoint walks.
+
+    A reply that arrived after a failure carries a notice naming what failed;
+    when nothing is left to try, the failure is left on the body for
+    ``failure_reply``. ``section`` names the call in both, as the player
+    should read it.
     """
-    if not chain:
+    named = requested_model(body_json)
+    attempts = attempts_for(chain, named)
+    if not attempts:
         return (
             {"error": {"message": "No endpoint configured for this request", "type": "proxy_error"}},
             503,
@@ -432,10 +538,12 @@ async def forward_llm_chain(
     effective_timeout = timeout or httpx.Timeout(settings.request_timeout, connect=10.0)
     forward_fn = _resolve_proxy_override("_do_forward", _do_forward)
     failover_notes: list[str] = []
-    # What the request named, before any Default Model filled the body in.
-    named = requested_model(body_json)
+    # Every attempt that failed, as the notice and the failure reply name it.
+    failed: list[dict[str, str]] = []
 
-    for idx, candidate in enumerate(chain):
+    for attempt_no, attempt in enumerate(attempts):
+        candidate, model = attempt.candidate, attempt.model
+        first_attempt = attempt_no == 0
         upstream_url = _build_upstream_url(candidate.base_url, path, candidate.api_base_path)
 
         if update_body_meta:
@@ -452,13 +560,11 @@ async def forward_llm_chain(
         else:
             trial_headers = auth_headers(candidate.api_key)
 
-        effective_model = named or candidate.model
-
         # Candidates may carry different endpoint- and model-level parameters, so
         # the first candidate's resolved set is not reusable. Re-resolve against
         # this one. The pure user-settings layer travels on body_json from the
         # driver path and does not include Candidate 0's endpoint/model params.
-        if idx == 0 and body_bytes is not None and "_gitv_llm_params" in body_json:
+        if first_attempt and body_bytes is not None and "_gitv_llm_params" in body_json:
             candidate_params = body_json.get("_gitv_llm_params", {})
         else:
             layers: list[tuple[str, list[ParamDef]]] = [
@@ -468,7 +574,7 @@ async def forward_llm_chain(
                     else "endpoint",
                     candidate.parameters,
                 ),
-                (f"model '{effective_model}'", candidate.params_for_model(effective_model)),
+                (f"model '{model}'", candidate.params_for_model(model)),
             ]
             resolved = resolve(layers)
             user_params = body_json.get("_gitv_user_llm_params", {})
@@ -476,30 +582,32 @@ async def forward_llm_chain(
 
         if body_bytes is not None:
             forward_body = body_bytes
-            # Only a request that names no model has a Default Model written
-            # into its body.
-            swap_model = bool(
-                not named and candidate.model and body_json.get("model") != candidate.model
-            )
+            # The body carries the request's own model until an attempt names another.
+            swap_model = bool(model and body_json.get("model") != model)
             needs_rebuild = swap_model or (
-                idx > 0 and candidate_params != body_json.get("_gitv_llm_params", {})
+                not first_attempt and candidate_params != body_json.get("_gitv_llm_params", {})
             )
             if needs_rebuild:
-                trial_body = dict(body_json)
-                if idx > 0:
-                    for prev_key in body_json.get("_gitv_llm_params", {}):
-                        if prev_key not in candidate_params:
-                            trial_body.pop(prev_key, None)
+                # Built on the body that was sent, not on body_json: a
+                # verification retry and a tool round send more than
+                # body_json's messages, and a retry must carry the same.
+                try:
+                    trial_body = json.loads(body_bytes)
+                except ValueError:
+                    trial_body = {k: v for k, v in body_json.items() if not k.startswith("_gitv")}
+                for prev_key in body_json.get("_gitv_llm_params", {}):
+                    if prev_key not in candidate_params:
+                        trial_body.pop(prev_key, None)
                 if swap_model:
-                    trial_body["model"] = candidate.model
+                    trial_body["model"] = model
                 trial_body = apply_to_body(trial_body, candidate_params)
                 forward_body = json.dumps(
                     {k: v for k, v in trial_body.items() if not k.startswith("_gitv")}
                 ).encode()
         else:
             trial_body = {k: v for k, v in body_json.items() if not k.startswith("_gitv")}
-            if effective_model:
-                trial_body["model"] = effective_model
+            if model:
+                trial_body["model"] = model
             trial_body["stream"] = False
             trial_body = apply_to_body(trial_body, candidate_params)
             forward_body = json.dumps(trial_body).encode()
@@ -508,7 +616,7 @@ async def forward_llm_chain(
             forward_body,
             body_json,
             provider=candidate.provider,
-            model=effective_model,
+            model=model,
             base_url=candidate.base_url,
         )
 
@@ -527,15 +635,16 @@ async def forward_llm_chain(
                 candidate.endpoint_name, upstream_url,
             )
             _record_call(
-                body_json, candidate, idx, started,
+                body_json, candidate, attempt_no, started,
                 status_code=0, response_data=None, error=str(exc)[:500],
                 purpose=purpose, stage_index=stage_index, rule_id=rule_id,
-                model=effective_model,
+                model=model,
             )
+            detail = _note_detail(f"{type(exc).__name__}: {exc}")
             failover_notes.append(
-                f"'{candidate.endpoint_name}' failed with an exception: "
-                f"{_note_detail(f'{type(exc).__name__}: {exc}')}"
+                f"'{candidate.endpoint_name}' failed with an exception: {detail}"
             )
+            failed.append({"endpoint": candidate.endpoint_name, "model": model, "error": detail})
             continue
 
         # A non-200 carries the upstream's reason in its body. The call record
@@ -543,17 +652,23 @@ async def forward_llm_chain(
         # the notes are all the client sees when every candidate has failed.
         reason = "" if status_code == 200 else error_message(response_data)
         _record_call(
-            body_json, candidate, idx, started,
+            body_json, candidate, attempt_no, started,
             status_code=status_code, response_data=response_data, error=reason[:500],
             purpose=purpose, stage_index=stage_index, rule_id=rule_id,
-            model=effective_model,
+            model=model,
         )
 
         if status_code == 200:
-            if failover_notes:
+            if failed:
                 logger.info(
-                    "Failover: succeeded on candidate %d/%d '%s' after %d failure(s)",
-                    idx + 1, len(chain), candidate.endpoint_name, len(failover_notes),
+                    "Failover: succeeded on endpoint '%s' with model '%s' after %d failed attempt(s)",
+                    candidate.endpoint_name, model, len(failed),
+                )
+                _note_fallback(
+                    body_json,
+                    _fallback_notice(
+                        failed, candidate.endpoint_name, model, attempt.default_retry, section, named
+                    ),
                 )
             return response_data, 200
 
@@ -565,8 +680,17 @@ async def forward_llm_chain(
         if reason:
             note += f": {_note_detail(reason)}"
         failover_notes.append(note)
+        failed.append({
+            "endpoint": candidate.endpoint_name,
+            "model": model,
+            "error": f"HTTP {status_code}" + (f": {_note_detail(reason)}" if reason else ""),
+        })
 
-    logger.warning("Failover: all %d endpoint(s) exhausted", len(chain))
+    logger.warning("Failover: all %d attempt(s) on %d endpoint(s) exhausted", len(attempts), len(chain))
+    # Left on the body for the proxy, which turns it into the reply once every
+    # response-side stage has been skipped. Returned as a reply from here, the
+    # text would be verified, memory-mined and hashed as though a model wrote it.
+    body_json["_gitv_upstream_failure"] = {"section": section, "failed": list(failed)}
     return (
         {
             "error": {
@@ -586,19 +710,20 @@ async def _forward_with_failover(
     headers: dict[str, str],
     timeout: httpx.Timeout,
     body_bytes: bytes,
+    section: str = "the main reply",
 ) -> tuple[dict[str, Any], int]:
     """Forward a request through the failover chain.
 
-    Iterates candidates in priority order. Any failure (any HTTP status != 200
-    or any exception) advances to the next candidate — there is no
-    retryable/non-retryable distinction, because different endpoints may carry
-    different models, API keys, or providers (e.g. a free OpenRouter key
-    failing over to a paid endpoint). Only total exhaustion returns an error.
+    Iterates the chain in order. A failed attempt advances to what its
+    endpoint allows -- the Default Model retry, then the endpoint it links to
+    as its failover -- with no retryable/non-retryable distinction, because
+    endpoints may carry different models, API keys, or providers. Only total
+    exhaustion returns an error.
 
     The `path` is the request path (e.g. '/v1/chat/completions'); each
     candidate's base_url + api_base_path produce a distinct upstream URL."""
     return await forward_llm_chain(
-        body_json, chain, method, path, headers, timeout, body_bytes,
+        body_json, chain, method, path, headers, timeout, body_bytes, section=section,
     )
 
 

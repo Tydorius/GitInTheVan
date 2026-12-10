@@ -472,7 +472,8 @@ _TOOL_LIST: list[Tool] = [
         docs={
             "list": (
                 "Lists every endpoint the user owns, with role tag, priority, provider, "
-                "default model and curated model list.\n"
+                "default model, curated model list and On failure settings "
+                "(retry_with_default_model, failover_endpoint_id, failover_model).\n"
                 "API keys are never returned; each row carries api_key_set instead.\n"
                 "Call this first to get endpoint ids for update_endpoint, "
                 "list_endpoint_models or attach_skill."
@@ -492,6 +493,14 @@ _TOOL_LIST: list[Tool] = [
                 "sized against; a curated model in `models` can carry its own, "
                 "matched by its exact name. Set it when the model's name is not one "
                 "GitV recognises and lore is being cut for lack of room.\n"
+                "On failure: retry_with_default_model retries a failed call once "
+                "with the endpoint's default model; failover_endpoint_id names "
+                "another of the user's own endpoints that takes over when this "
+                "one cannot answer (null or an empty string clears it; the id "
+                "must come from list_endpoints); failover_model is the model to "
+                "send there, blank for the model the request named. The endpoint "
+                "picked follows its own On failure settings. Endpoints do not "
+                "stand in for one another because they share a role tag.\n"
                 "api_key is stripped before the call: the assistant cannot set "
                 "provider credentials.\n"
                 "Call list_endpoints first to get the id and to see current values."
@@ -2101,13 +2110,16 @@ _TOOL_LIST: list[Tool] = [
         name="report_routing",
         group="selfcheck",
         risk=Risk.READ,
-        summary="Show the failover chain per role tag and what each API key routes to.",
+        summary="Show the endpoints behind each role tag, what each endpoint does on failure, and what each API key routes to.",
         kind="local",
         handler=_selfcheck_handler("report_routing"),
         doc=(
-            "Reports the ordered failover chain for every role tag in use, the "
-            "no-key fallback endpoint, and which endpoint each of the user's "
-            "API keys routes to.\n"
+            "Reports the endpoints behind every role tag in use, in priority "
+            "order (a tag is not a failover chain), what each endpoint does "
+            "when a call fails on it, the no-key fallback endpoint, and which "
+            "endpoint each of the user's API keys routes to.\n"
+            "A failover endpoint that has been disabled or deleted is reported "
+            "as a finding: it resolves to nothing on every call.\n"
             "Never returns key material, only whether one is set.\n"
             "Takes no arguments."
         ),
