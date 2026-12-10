@@ -657,7 +657,11 @@ async def _explain_parameters(ctx: Any, args: dict[str, Any]) -> list[CheckResul
             if us and us.summarization_endpoint_id:
                 endpoint = (
                     await db.execute(
-                        select(Endpoint).where(Endpoint.id == us.summarization_endpoint_id, Endpoint.enabled.is_(True))
+                        select(Endpoint).where(
+                            Endpoint.id == us.summarization_endpoint_id,
+                            Endpoint.user_id == ctx.user_id,
+                            Endpoint.enabled.is_(True),
+                        )
                     )
                 ).scalar_one_or_none()
             model = model or (us.summarization_model if us else "") or (endpoint.default_model if endpoint else "")
@@ -1443,7 +1447,11 @@ async def _probe_judge(ctx: Any, args: dict[str, Any]) -> list[CheckResult]:
         model = ""
         if endpoint_id:
             endpoint = (
-                await db.execute(select(Endpoint).where(Endpoint.id == endpoint_id, Endpoint.enabled.is_(True)))
+                await db.execute(
+                    select(Endpoint).where(
+                        Endpoint.id == endpoint_id, Endpoint.user_id == ctx.user_id, Endpoint.enabled.is_(True)
+                    )
+                )
             ).scalar_one_or_none()
             if endpoint is None and not has_regex:
                 return [CheckResult("probe_judge", False, "The configured verification endpoint was not found or is disabled")]
@@ -1509,7 +1517,13 @@ async def _probe_summarizer(ctx: Any, args: dict[str, Any]) -> list[CheckResult]
         if not us or not us.summarization_endpoint_id:
             return [CheckResult("probe_summarizer", False, "No summarization endpoint configured")]
         endpoint = (
-            await db.execute(select(Endpoint).where(Endpoint.id == us.summarization_endpoint_id, Endpoint.enabled.is_(True)))
+            await db.execute(
+                select(Endpoint).where(
+                    Endpoint.id == us.summarization_endpoint_id,
+                    Endpoint.user_id == ctx.user_id,
+                    Endpoint.enabled.is_(True),
+                )
+            )
         ).scalar_one_or_none()
         if endpoint is None:
             return [CheckResult("probe_summarizer", False, "The configured summarization endpoint was not found or is disabled")]

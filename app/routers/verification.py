@@ -422,6 +422,10 @@ async def test_verification(
     user_settings = settings_result.scalar_one_or_none()
 
     endpoint_id = req.endpoint_id
+    if endpoint_id:
+        # The judge call goes out with this endpoint's stored key, so a
+        # supplied id has to be the caller's own.
+        endpoint_id = await assert_owned_endpoint_id(db, endpoint_id, current_user.id)
     if not endpoint_id and user_settings:
         endpoint_id = user_settings.verification_endpoint_id
 
@@ -432,7 +436,9 @@ async def test_verification(
         )
 
     ep_result = await db.execute(
-        select(Endpoint).where(Endpoint.id == endpoint_id, Endpoint.enabled.is_(True))
+        select(Endpoint).where(
+            Endpoint.id == endpoint_id, Endpoint.user_id == current_user.id, Endpoint.enabled.is_(True)
+        )
     )
     endpoint = ep_result.scalar_one_or_none()
     if endpoint is None:
