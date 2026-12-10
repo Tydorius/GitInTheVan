@@ -218,7 +218,7 @@ async def _resolve_stage_endpoint(
     level of `_resolve_stage_starts` returns as soon as it finds at least one
     match; every endpoint it names is then followed by the endpoint it links
     to as its failover, so a stage's call gets the same on-failure attempts
-    on an endpoint that any other call would."""
+    on an endpoint that the main reply would."""
     endpoints, model = await _resolve_stage_starts(db, stage, user_id, body_json)
     from app.services.routing import with_failover_links
 

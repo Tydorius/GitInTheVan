@@ -1,10 +1,14 @@
-"""An endpoint's "on failure" setting applies wherever the endpoint is used.
+"""An endpoint's "on failure" setting follows the endpoint through the calls
+that produce the chat's reply.
 
 tests/test_failover.py covers the main reply. This file covers the other
-calls GitV makes on a user's endpoints -- the verification judge, a map
-stage, a Passenger call, a tool round -- what each does when every attempt
-has failed, the attempt order itself, the Debug timeline (rule 16), and the
-upgrade path (rule 10).
+calls that make it -- the verification judge, a map stage, a Passenger call,
+a tool round -- what each does when every attempt has failed, the attempt
+order itself, the Debug timeline (rule 16), the reply's place in its
+conversation, and the upgrade path (rule 10).
+
+Not covered, and as before: the summarizers, the lexicon compile and the
+Assistant make one attempt on the endpoint each is set to use.
 
 What remains of a failure, by call:
 
@@ -28,7 +32,7 @@ from app.models.cantrip import Cantrip
 from app.models.endpoint import Endpoint
 from app.services.routing import Attempt, FailoverEndpoint, attempts_for
 from tests.conftest import TestSessionLocal
-from tests.test_failover import _Upstream
+from tests.test_failover import _anchors, _Upstream
 from tests.test_phase17 import _handler, _make_endpoint, _me, _stage_names, _traced_body
 
 APPROVE = json.dumps({"violation": False, "reason": "", "severity": "none"})
@@ -305,6 +309,8 @@ class TestAMapStage:
             "[OOC: GitV: Stage 1 'Plan' of map 'Routed' failed: model 'fancy-model' failed on endpoint "
             "'Planner' (HTTP 500: down (500)); model 'plan-model' failed on endpoint 'Planner' (HTTP 503: down (503))]"
         )
+        # The failed request is still a turn of the chat.
+        assert len(await _anchors()) == 1
 
     async def test_a_stage_follows_its_endpoint_s_failover_link(
         self, admin_client, httpx_mock, proxy_settings
@@ -513,11 +519,10 @@ class TestAToolRound:
     endpoint, so a failure there ended the request whatever the endpoint was
     set to do."""
 
-    async def _loop(
+    async def _request(
         self, admin_client, monkeypatch, httpx_mock, failing: dict[tuple[str, str], int]
-    ) -> tuple[tuple[dict, int] | None, _Upstream, dict]:
-        from app.services.proxy import _run_driver_callable_loop
-
+    ) -> tuple[str, dict, _Upstream]:
+        """A driver-callable request, its tool, and an upstream that fails as `failing` says."""
         client, _, _ = admin_client
         uid = await _me(client)
         endpoint = await _endpoint(client, "Main", "main", default_model="test-model")
@@ -535,11 +540,33 @@ class TestAToolRound:
             "_gitv_driver_callable": True, "_gitv_driver_callable_turns": 1,
             "_gitv_failover_chain": chain,
         }
-        upstream = _Upstream(httpx_mock, "main", failing=failing)
+        return uid, body_json, _Upstream(httpx_mock, "main", failing=failing)
+
+    async def _loop(
+        self, admin_client, monkeypatch, httpx_mock, failing: dict[tuple[str, str], int]
+    ) -> tuple[tuple[dict, int] | None, _Upstream, dict]:
+        from app.services.proxy import _run_driver_callable_loop
+
+        uid, body_json, upstream = await self._request(admin_client, monkeypatch, httpx_mock, failing)
         result = await _run_driver_callable_loop(
             body_json, "POST", f"http://main.test{PATH}", {}, httpx.Timeout(30), uid, {}, path=PATH,
         )
         return result, upstream, body_json
+
+    async def _through_the_exit(self, admin_client, monkeypatch, httpx_mock, failing) -> tuple[Any, _Upstream]:
+        """The same request, returned through the exit the proxy answers from."""
+        from app.services.proxy import _forward_non_streaming_verified
+
+        uid, body_json, upstream = await self._request(admin_client, monkeypatch, httpx_mock, failing)
+        body_json.update({
+            "_gitv_chat_id": "chat-tools",
+            "_gitv_messages_for_hash": [{"role": "user", "content": "roll"}],
+        })
+        sent = json.dumps({"model": "fancy-model", "messages": [{"role": "user", "content": "roll"}]}).encode()
+        response = await _forward_non_streaming_verified(
+            "POST", f"http://main.test{PATH}", {}, sent, body_json, httpx.Timeout(30), uid, {}, path=PATH,
+        )
+        return response, upstream
 
     async def test_a_round_that_fails_gets_the_endpoint_s_attempts(self, admin_client, monkeypatch, httpx_mock):
         result, upstream, body_json = await self._loop(
@@ -567,6 +594,22 @@ class TestAToolRound:
         assert result is not None and result[1] == 503
         assert body_json["_gitv_upstream_failure"]["section"] == "the main reply"
         assert len(body_json["_gitv_upstream_failure"]["failed"]) == 2
+
+    async def test_through_the_exit_the_failure_is_the_reply_and_the_chat_keeps_its_place(
+        self, admin_client, monkeypatch, httpx_mock
+    ):
+        """The loop leaves the failure on the body. The exit that answers a
+        driver-callable request is the one that turns it into the reply."""
+        response, upstream = await self._through_the_exit(
+            admin_client, monkeypatch, httpx_mock, {("main", "fancy-model"): 500, ("main", "test-model"): 503}
+        )
+
+        assert upstream.sent == [("main", "fancy-model"), ("main", "test-model")]
+        assert response.status_code == 200
+        assert json.loads(response.body)["choices"][0]["message"]["content"].startswith(
+            "[OOC: GitV: The main reply failed: "
+        )
+        assert [chat for _, chat in await _anchors()] == ["chat-tools"]
 
 
 def test_the_same_fallback_is_announced_once():
@@ -695,6 +738,88 @@ class TestTheDebugTimeline:
         response = {"error": {"message": "No endpoint configured for this request"}}
 
         assert failure_reply(response, status, {"messages": []}) == (response, status)
+
+
+# ============================================================================
+# The reply's place in the conversation
+# ============================================================================
+
+
+class TestTheAnchorOfAFailedRequest:
+    """`_failure_as_reply`: the failure becomes the reply, and the failed
+    request keeps its place in its conversation."""
+
+    @staticmethod
+    def _body(uid: str) -> dict:
+        body = _traced_body(uid)
+        body["_gitv_chat_id"] = "chat-1"
+        body["_gitv_messages_for_hash"] = [{"role": "user", "content": "Hello"}]
+        body["_gitv_upstream_failure"] = {
+            "section": "the main reply",
+            "failed": [{"endpoint": "A", "model": "m", "error": "HTTP 500"}],
+        }
+        return body
+
+    async def test_the_anchor_is_recorded_and_named_on_the_timeline(self):
+        from app.services.conversation import compute_hash
+        from app.services.proxy import _failure_as_reply
+
+        body = self._body("u")
+
+        response, status = await _failure_as_reply({"error": {"message": "All endpoints failed"}}, 503, body, "u")
+
+        assert status == 200
+        assert response["choices"][0]["message"]["content"] == (
+            "[OOC: GitV: The main reply failed: model 'm' failed on endpoint 'A' (HTTP 500)]"
+        )
+        assert _stage_names(body)[-2:] == ["upstream_failure", "conversation_anchor"]
+        assert await _anchors() == [(compute_hash([{"role": "user", "content": "Hello"}]), "chat-1")]
+
+    async def test_a_request_outside_any_chat_records_nothing(self):
+        from app.services.proxy import _failure_as_reply
+
+        body = self._body("u")
+        body.pop("_gitv_chat_id")
+
+        response, status = await _failure_as_reply({"error": {}}, 503, body, "u")
+
+        assert status == 200
+        assert "conversation_anchor" not in _stage_names(body)
+        assert await _anchors() == []
+
+    async def test_an_unauthenticated_request_records_nothing(self):
+        from app.services.proxy import _failure_as_reply
+
+        response, status = await _failure_as_reply({"error": {}}, 503, self._body("u"), None)
+
+        assert status == 200
+        assert await _anchors() == []
+
+    async def test_a_reply_that_succeeded_is_left_to_the_response_stages(self):
+        """They already record its anchor. A judge that ran out of attempts
+        leaves the flag on a reply that is still returned, so the status, not
+        the flag, decides."""
+        from app.services.proxy import _failure_as_reply
+
+        body = self._body("u")
+        response = {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        assert await _failure_as_reply(response, 200, body, "u") == (response, 200)
+
+        assert await _anchors() == []
+        assert "conversation_anchor" not in _stage_names(body)
+
+    async def test_an_error_that_is_not_a_chain_s_is_left_alone(self):
+        from app.services.proxy import _failure_as_reply
+
+        body = self._body("u")
+        body.pop("_gitv_upstream_failure")
+        response = {"error": {"message": "No endpoint configured for this request"}}
+
+        assert await _failure_as_reply(response, 503, body, "u") == (response, 503)
+
+        assert await _anchors() == []
+        assert "conversation_anchor" not in _stage_names(body)
 
 
 # ============================================================================

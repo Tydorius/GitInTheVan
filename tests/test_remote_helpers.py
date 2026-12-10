@@ -559,12 +559,18 @@ def mutate():
 
 @pytest.fixture
 def tiny_project(tmp_path):
-    """A one-function module and the one test that depends on it."""
+    """A one-function module and the one test that depends on it.
+
+    The nested run gets the project as its rootdir. It starts in the
+    repository and its one argument is on Temp, outside it; without a
+    rootdir pytest walks the whole of Temp to find where collection starts,
+    which is slow and fails when another program removes an entry mid-walk.
+    """
     (tmp_path / "calc.py").write_text("def double(x):\n    return x * 2\n", encoding="utf-8")
     (tmp_path / "test_calc.py").write_text(
         "from calc import double\n\n\ndef test_double():\n    assert double(3) == 6\n", encoding="utf-8"
     )
-    return tmp_path / "calc.py", [str(tmp_path / "test_calc.py")]
+    return tmp_path / "calc.py", ["--rootdir", str(tmp_path), str(tmp_path / "test_calc.py")]
 
 
 class TestMutate:
@@ -612,7 +618,7 @@ class TestMutate:
     def test_a_run_that_cannot_collect_is_errored_not_caught(self, mutate, tiny_project, capsys):
         code, pytest_args = tiny_project
         before = code.read_bytes()
-        missing = [str(code.parent / "nope.py")]
+        missing = ["--rootdir", str(code.parent), str(code.parent / "nope.py")]
         rc = mutate.main(["--file", str(code), "--old", "x * 2", "--new", "x * 3", "--", *missing])
         assert rc == 1 and "RESULT: ERRORED" in capsys.readouterr().out
         assert code.read_bytes() == before
@@ -625,7 +631,7 @@ class TestMutate:
         )
         before = code.read_bytes()
         rc = mutate.main(["--file", str(code), "--old", "y = x\n    return y * 2", "--new", "y = x\n    return y * 3",
-                          "--", str(tmp_path / "test_crlf.py")])
+                          "--", "--rootdir", str(tmp_path), str(tmp_path / "test_crlf.py")])
         assert rc == 0 and "crlf.py:2" in capsys.readouterr().out
         assert code.read_bytes() == before
 

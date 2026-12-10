@@ -468,8 +468,49 @@ class TestTheFailureReply:
         ])
 
         assert upstream.sent == [("ep1", "test")]
-        assert upstream.assistant_contents() == [""]
+        assert "failed on endpoint" not in json.dumps(upstream.bodies[-1])
+        # Nothing is left where the note was: an empty assistant message
+        # reaches the provider on some services as a refused request.
+        assert upstream.assistant_contents() == []
+        assert [m["role"] for m in upstream.bodies[-1]["messages"] if m["role"] != "system"] == ["user", "user"]
         assert again == "ok"
+
+    async def test_the_chat_goes_on_after_a_failure(self, page, httpx_mock):
+        """The failure is the bot's reply, so a player who types on instead of
+        swiping sends it back inside the history. The failed request is still
+        a turn of the chat: its anchor is recorded as any reply's is, or the
+        next request matches no conversation and starts a new one, without
+        the chat's data, memories and summaries."""
+        await self._everything_fails(page, httpx_mock)
+        failure = await page.chat()
+        upstream = _Upstream(httpx_mock, "ep1")
+
+        await page.chat(history=[
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": failure},
+            {"role": "user", "content": "try again"},
+        ])
+
+        anchors = await _anchors()
+        assert len(anchors) == 2, anchors
+        assert len({chat for _, chat in anchors}) == 1
+        assert upstream.sent == [("ep1", "test")]
+
+    async def test_a_streaming_request_fails_the_same_way_and_the_chat_keeps_its_place(self, page, httpx_mock):
+        """A stream is held back while GitInTheVan works on it and sent on as
+        SSE afterwards; the failure leaves by that exit too."""
+        await self._everything_fails(page, httpx_mock)
+
+        resp = await page.client.post(
+            "/v1/chat/completions",
+            json={"model": "test", "messages": [{"role": "user", "content": "Hi"}], "stream": True},
+            headers={"Authorization": f"Bearer {page.api_key}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert _sse_text(resp).startswith("[OOC: GitV: The main reply failed: model 'test' failed on endpoint 'EP1'")
+        assert len(await _anchors()) == 1
 
     async def test_an_endpoint_on_its_own_fails_the_same_way(self, page, httpx_mock):
         endpoint = await page.endpoint("Only")
@@ -525,7 +566,32 @@ class TestTheFailureReply:
             {"role": "assistant", "content": failure},
             {"role": "user", "content": "again"},
         ])
-        assert upstream.assistant_contents() == [""]
+        assert "quota exhausted" not in json.dumps(upstream.bodies[-1])
+        assert upstream.assistant_contents() == []
+
+
+async def _anchors() -> list[tuple[str, str]]:
+    """(hash, chat id) of every conversation anchor on record."""
+    from sqlalchemy import select
+
+    from app.models.conversation_hash import ConversationHash
+    from tests.conftest import TestSessionLocal
+
+    async with TestSessionLocal() as db:
+        rows = (
+            await db.execute(select(ConversationHash.hash_value, ConversationHash.internal_chat_id))
+        ).all()
+    return [(row[0], row[1]) for row in rows]
+
+
+def _sse_text(resp) -> str:
+    """The text of a chunked reply, joined back together."""
+    text = ""
+    for line in resp.text.splitlines():
+        if line.startswith("data: ") and line != "data: [DONE]":
+            for choice in json.loads(line[len("data: "):]).get("choices", []):
+                text += (choice.get("delta") or {}).get("content") or ""
+    return text
 
 
 # ============================================================================

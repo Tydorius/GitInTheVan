@@ -103,9 +103,10 @@ def attempts_for(chain: list[FailoverEndpoint], named: str = "") -> list[Attempt
     else the model the call named (`named`), else the endpoint's own Default
     Model. The Default Model follows once more when the endpoint asks for it
     and it is not the model just tried -- `retry_with_default_model`, the
-    endpoint's own "on failure" setting, honoured wherever the endpoint is
-    used. The endpoint linked as its failover comes next. `chain` is in link
-    order with each endpoint once, as `_build_failover_chain` leaves it.
+    endpoint's own "on failure" setting. The endpoint linked as its failover
+    comes next. `chain` is in link order with each endpoint once, as
+    `_build_failover_chain` leaves it. Not every call walks this list: the
+    summarizers, the lexicon compile and the Assistant make one attempt each.
     """
     attempts: list[Attempt] = []
     for idx, candidate in enumerate(chain):

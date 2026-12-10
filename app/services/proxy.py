@@ -74,6 +74,9 @@ from app.services.upstream import (
     _record_call as _record_call,
 )
 from app.services.upstream import (
+    _resolve_proxy_override as _resolve_proxy_override,
+)
+from app.services.upstream import (
     _StreamAccumulator as _StreamAccumulator,
 )
 from app.services.upstream import (
@@ -99,6 +102,40 @@ logger = logging.getLogger(__name__)
 
 FORWARD_HEADERS = {"content-type", "accept"}
 SKIP_HEADERS = {"host", "authorization", "content-length", "transfer-encoding"}
+
+
+async def _failure_as_reply(
+    response_data: dict[str, Any], status_code: int, body_json: dict[str, Any], user_id: str | None
+) -> tuple[dict[str, Any], int]:
+    """`failure_reply`, then the conversation anchor a failed request still needs.
+
+    The failure is the bot's reply, so the client keeps it and sends it back
+    when the player types on instead of swiping. The next request finds its
+    chat by a hash of the messages the previous one was sent, and the stages
+    that record it run for a reply only. Without this the next request would
+    match no conversation and start a new one, without the chat's data,
+    memories and summaries.
+    """
+    if status_code == 200 or not body_json.get("_gitv_upstream_failure"):
+        return response_data, status_code
+    response_data, status_code = failure_reply(response_data, status_code, body_json)
+    if user_id and body_json.get("_gitv_chat_id"):
+        anchor_fn = _resolve_proxy_override("_record_conversation_anchor", _record_conversation_anchor)
+        try:
+            await anchor_fn(response_data, user_id, body_json)
+        except Exception:
+            # The failure is all the player gets from this request; losing it
+            # over an anchor would replace it with a generic error.
+            logger.exception("Conversation anchor not recorded for a failed request")
+        else:
+            if body_json.get("_gitv_debug") is not None:
+                from app.services.debug import debug_capture_response
+
+                debug_capture_response(
+                    body_json, "conversation_anchor", "Conversation Anchor",
+                    detail="Recorded although every attempt failed, so the chat goes on from this reply",
+                )
+    return response_data, status_code
 
 
 def _append_user_tail(messages: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
@@ -1013,7 +1050,7 @@ async def _forward_request_impl(
 
             # A stage whose every attempt failed becomes the reply here, as the
             # main reply does on the other exits.
-            response_data, map_status = failure_reply(response_data, map_status, body_json)
+            response_data, map_status = await _failure_as_reply(response_data, map_status, body_json, user_id)
 
             if map_status == 200 and stream:
                 ux_settings = await _load_ux_settings(user_id)
@@ -1698,7 +1735,9 @@ async def _forward_non_streaming_verified(
                     timeout=timeout,
                     path=path,
                 )
-                response_data, status_code = failure_reply(response_data, status_code, body_json)
+                response_data, status_code = await _failure_as_reply(
+                    response_data, status_code, body_json, user_id
+                )
                 return JSONResponse(status_code=status_code, content=response_data)
         except Exception:
             logger.exception("Driver-callable loop failed, falling through to normal forward")
@@ -1748,7 +1787,7 @@ async def _forward_non_streaming_verified(
         timeout=timeout,
         path=path,
     )
-    response_data, status_code = failure_reply(response_data, status_code, body_json)
+    response_data, status_code = await _failure_as_reply(response_data, status_code, body_json, user_id)
     return JSONResponse(status_code=status_code, content=response_data)
 
 
@@ -2025,7 +2064,7 @@ async def _forward_streaming_with_memory(
     )
     # A request whose every attempt failed becomes a reply after the response
     # stages have been skipped, then re-emitted as SSE like any other.
-    response_data, status_code = failure_reply(response_data, status_code, body_json)
+    response_data, status_code = await _failure_as_reply(response_data, status_code, body_json, user_id)
     if status_code == 200:
         ux_settings = await _load_ux_settings(user_id)
         return _convert_to_sse(

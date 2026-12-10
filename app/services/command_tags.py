@@ -158,8 +158,36 @@ def strip_action_commands_from_messages(messages: list[dict[str, Any]]) -> list[
     return _strip_from_messages(messages, strip_action_commands)
 
 
+def _blank(text: Any) -> bool:
+    return not (isinstance(text, str) and text.strip())
+
+
 def strip_gitv_notices_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return _strip_from_messages(messages, strip_gitv_notices)
+    """Strip GitV notes, and drop what the strip leaves with no text.
+
+    A failure comes back as a reply that is only a note (0.55.0), and the
+    client keeps that reply in the history it sends back. Emptied and sent
+    on, it would reach the provider as an empty message, which some services
+    refuse. Text that was blank before the strip is not the strip's doing
+    and stays.
+    """
+    result: list[dict[str, Any]] = []
+    for original, stripped in zip(messages, _strip_from_messages(messages, strip_gitv_notices)):
+        before, after = original.get("content"), stripped.get("content")
+        if isinstance(after, list) and isinstance(before, list):
+            # A text part the strip emptied goes; an image part keeps its message.
+            kept = [
+                part for part, was in zip(after, before)
+                if not (_blank(part.get("text") if isinstance(part, dict) else None)
+                        and isinstance(was, dict) and not _blank(was.get("text")))
+            ]
+            if not kept and after:
+                continue
+            stripped = {**stripped, "content": kept}
+        if isinstance(after, str) and _blank(after) and not _blank(before):
+            continue
+        result.append(stripped)
+    return result
 
 
 async def load_persistent_overrides(

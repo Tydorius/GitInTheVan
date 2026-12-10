@@ -196,7 +196,7 @@ class PassengerHandler:
 
         # The model the script named, then what each endpoint allows on
         # failure -- its Default Model, the endpoint it links to -- the same
-        # attempts any other call on that endpoint makes.
+        # attempts the main reply makes on that endpoint.
         for attempt_no, attempt in enumerate(attempts_for(chain, model)):
             candidate = attempt.candidate
             started = time.monotonic()

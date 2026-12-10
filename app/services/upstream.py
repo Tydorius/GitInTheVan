@@ -425,10 +425,10 @@ def _fallback_notice(
 ) -> str:
     """What failed, then what answered in its place, then where.
 
-    The shape the maintainer asked for: "'model-id' failed, fell back to
-    default model 'default-model-id' for 'specific section'". A failover
-    endpoint names the model it answered with when that is not `named`, the
-    model the call itself asked for.
+    It reads "'model-id' failed, fell back to default model
+    'default-model-id' for 'specific section'". A failover endpoint names
+    the model it answered with when that is not `named`, the model the call
+    itself asked for.
     """
     landed = f"default model '{model}'" if default_retry else f"endpoint '{landed_on}'"
     if not default_retry and model and model != named:
@@ -518,7 +518,8 @@ async def forward_llm_chain(
     model sent. A candidate's ``model`` is its endpoint's Default Model and is
     sent only when the request names none. Which attempts a failure may go on
     to -- the Default Model, the endpoint linked as its failover -- is
-    ``attempts_for``, the same list every caller of an endpoint walks.
+    ``attempts_for``, the same list the judge, a map stage and a Passenger
+    call walk.
 
     A reply that arrived after a failure carries a notice naming what failed;
     when nothing is left to try, the failure is left on the body for

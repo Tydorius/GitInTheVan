@@ -396,13 +396,19 @@ with an assistant message instead:
 [OOC: GitV: The main reply failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key); model 'gpt-4o-mini' failed on endpoint 'OpenAI' (HTTP 401: invalid api key)]
 ```
 
-For a [map](#maps), the note names the stage and the map.
+For a [map](#maps), the note names the stage and the map. The client keeps
+that message as the bot's reply. If you type on instead of swiping,
+GitInTheVan takes it back out of the next request, and the chat carries on
+with its stored data, memories and summaries.
 
-The setting applies wherever GitInTheVan uses the endpoint: the main reply
-(including the rounds of a model using tools), the verification retry, the
-verification judge, map stages and Passenger calls. Three things are as they
-were:
+The setting applies to the calls that produce the chat's reply: the main
+reply (including the rounds of a model using tools), the verification retry,
+the verification judge, map stages and Passenger calls. Four things are as
+they were:
 
+- The **chat summarizer**, the **scenario summarizer**, the **lexicon**
+  compile and the **Assistant** make one attempt on the endpoint each is set
+  to use. An endpoint's **On failure** settings do not apply to those calls.
 - A **verification judge** that cannot run does not block the reply. The
   reply is returned unchecked, and the [Verification](#verification) log
   marks the rule as not having run.

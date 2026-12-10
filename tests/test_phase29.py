@@ -141,6 +141,48 @@ class TestActionCommandParsing:
         msgs = [{"role": "user", "content": "[OOC: GitV: done] bye"}]
         assert strip_gitv_notices_from_messages(msgs)[0]["content"] == " bye"
 
+    def test_a_message_the_strip_empties_is_dropped(self):
+        """A failure comes back as a reply that is only a GitV note (0.55.0),
+        and the client sends that reply back in its history. Emptied and sent
+        on, it would reach the provider as an empty assistant message, which
+        some services refuse."""
+        note = "[OOC: GitV: The main reply failed: model 'm' failed on endpoint 'A' (HTTP 500)]"
+        msgs = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": note + "\n"},
+            {"role": "user", "content": "again"},
+        ]
+
+        stripped = strip_gitv_notices_from_messages(msgs)
+
+        assert [m["role"] for m in stripped] == ["user", "user"]
+        assert msgs[1]["content"] == note + "\n", "the caller's list is not mutated"
+
+    def test_what_was_blank_before_the_strip_stays(self):
+        """Not the strip's doing: a tool-call message with no content, an
+        empty message the client itself sent, an empty parts list."""
+        msgs = [
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1"}]},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": []},
+        ]
+
+        assert strip_gitv_notices_from_messages(msgs) == msgs
+
+    def test_in_a_parts_list_the_emptied_text_part_goes_and_the_rest_stays(self):
+        image = {"type": "image_url", "image_url": {"url": "http://x/y.png"}}
+
+        nothing_but_a_note = [{"role": "assistant", "content": [{"type": "text", "text": "[OOC: GitV: done]"}]}]
+        assert strip_gitv_notices_from_messages(nothing_but_a_note) == []
+
+        only_a_note = [{"role": "user", "content": [{"type": "text", "text": "[OOC: GitV: done]"}, dict(image)]}]
+        assert strip_gitv_notices_from_messages(only_a_note) == [{"role": "user", "content": [image]}]
+
+        with_text = [{"role": "user", "content": [{"type": "text", "text": "look [OOC: GitV: done]"}, image]}]
+        assert strip_gitv_notices_from_messages(with_text) == [
+            {"role": "user", "content": [{"type": "text", "text": "look "}, image]}
+        ]
+
 
 # ---------------------------------------------------------------------------
 # 29a: lexicon compiler, end to end through the proxy

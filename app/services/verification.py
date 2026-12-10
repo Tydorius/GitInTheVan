@@ -222,9 +222,10 @@ async def check_response(
 
     Every call goes through `proxy._do_forward`, so a judge on a provider
     endpoint routes through LiteLLM exactly as the driver does. Each rule
-    makes the attempts its judge endpoint allows on failure, the same ones
-    any other call on that endpoint makes; only when they are exhausted is
-    the judgment marked errored.
+    makes the attempts its judge endpoint allows on failure -- its Default
+    Model, then the endpoint linked as its failover -- the same ones the
+    main reply makes; only when they are exhausted is the judgment marked
+    errored.
 
     A non-200 has always meant "no violation, continue" -- an unreachable judge
     must not block the user's response. That is preserved, but the judgment is
@@ -352,7 +353,7 @@ async def check_response(
 
         # The judge model on the configured endpoint, then what that endpoint
         # allows on failure -- its Default Model, the endpoint it links to --
-        # the same attempts any other call on it would make.
+        # the same attempts the main reply would make.
         for attempt_no, attempt in enumerate(attempts_for(candidates)):
             candidate = attempt.candidate
             judge_model = attempt.model or model or "gpt-4"
