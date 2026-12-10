@@ -378,6 +378,10 @@ settings decide what happens next, in this order:
    name a failover of its own. No endpoint is tried twice, and a failover
    endpoint that has been disabled or deleted ends the chain there.
 
+![Endpoint On failure](media/gitv-endpoints-on-failure.png)
+
+*The On failure section of the Edit Endpoint dialog, with invented endpoints, captured 2026-12-09.*
+
 When a call arrives that way, the reply carries a note saying what failed
 and what answered:
 

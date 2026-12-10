@@ -320,6 +320,8 @@ settings decide what happens next, in this order:</p>
    name a failover of its own. No endpoint is tried twice, and a failover
    endpoint that has been disabled or deleted ends the chain there.</li>
 </ol>
+<p><img alt="Endpoint On failure" src="media/gitv-endpoints-on-failure.png"></p>
+<p><em>The On failure section of the Edit Endpoint dialog, with invented endpoints, captured 2026-12-09.</em></p>
 <p>When a call arrives that way, the reply carries a note saying what failed
 and what answered:</p>
 <pre><code>[OOC: GitV: model 'claude-sonnet-4' failed on endpoint 'OpenRouter' (HTTP 402: insufficient credits); fell back to default model 'gpt-4o-mini' for the main reply]
