@@ -97,6 +97,7 @@ async def call_chat(
     user_layer: list[ParamDef] | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     trace_body: dict[str, Any] | None = None,
+    section: str = "the assistant call",
 ) -> tuple[dict[str, Any], int, float, str]:
     """One chat completion, with the endpoint's On failure attempts.
 
@@ -104,7 +105,7 @@ async def call_chat(
     of the attempt that answered, or an error body naming every attempt that
     failed, with the last one's status. `fallback` says that an earlier
     attempt failed and a later one answered; it is blank otherwise. The
-    latency covers every attempt.
+    latency covers every attempt. `section` names the call in that note.
     """
     from app.services.debug_metrics import PURPOSE_ASSISTANT
     from app.services.upstream import _what_failed, side_call
@@ -131,7 +132,7 @@ async def call_chat(
     outcome = await side_call(
         trace_body, chain, named, build, params,
         purpose=PURPOSE_ASSISTANT, timeout=httpx.Timeout(timeout, connect=15.0),
-        section="the assistant call", stamp=stamp,
+        section=section, stamp=stamp,
     )
     latency_ms = (time.monotonic() - started) * 1000.0
 

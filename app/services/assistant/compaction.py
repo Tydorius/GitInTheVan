@@ -197,17 +197,22 @@ async def summarize(
     prior_summary: str = "",
     *,
     timeout: int = 120,
-) -> str | None:
-    """Fold old messages into a rolling summary. None means it did not work.
+) -> tuple[str | None, str, str]:
+    """Fold old messages into a rolling summary.
+
+    Returns (summary, fallback, failure). `summary` is None when there is not
+    one, and `failure` then says why, in the words the pane shows. `fallback`
+    is the note that says an earlier attempt failed and a later one answered;
+    it is blank when the first attempt did.
 
     One call, no tools, with the endpoint's On failure attempts. The caller
-    counts its usage and, when this returns None, must tell the user the
+    counts its usage and, when there is no summary, must tell the user the
     context was only elided.
     """
     from app.services.assistant.llm import call_chat
 
     if not messages_to_fold:
-        return prior_summary or None
+        return prior_summary or None, "", ""
 
     user_content = _fold_transcript(messages_to_fold)
     if prior_summary:
@@ -224,27 +229,30 @@ async def summarize(
     ]
 
     try:
-        data, status, _, _ = await call_chat(
+        data, status, _, fallback = await call_chat(
             chain,
             model,
             messages,
             tools=None,
             user_layer=user_layer,
             timeout=timeout,
+            section="the Assistant's context summary",
         )
     except Exception:
         logger.exception("Assistant compaction summary call raised")
-        return None
+        return None, "", "the call did not complete"
 
     if status != 200 or not isinstance(data, dict):
         logger.warning("Assistant compaction summary returned status %s", status)
-        return None
+        # The error body names every attempt that failed.
+        failure = str((data.get("error") or {}).get("message") or "") if isinstance(data, dict) else ""
+        return None, fallback, failure or f"every attempt failed (HTTP {status})"
 
     try:
         content = data["choices"][0]["message"].get("content") or ""
     except Exception:
         logger.warning("Assistant compaction summary response had no content")
-        return None
+        return None, fallback, "the reply had no content"
 
     content = content.strip()
-    return content or None
+    return content or None, fallback, "" if content else "the reply was empty"

@@ -175,7 +175,9 @@ class PassengerHandler:
         self, tag: str, instructions: str, context: str, model: str, n: int
     ) -> tuple[str | None, str]:
         from app.services.proxy import _build_upstream_url, _do_forward, _flag_injection_content, auth_headers
-        from app.services.upstream import _note_detail, _note_failed_call
+        from app.services.upstream import _fallback_notice, _note_detail, _note_failed_call, _note_fallback
+
+        section = "a Passenger call" + (f" (tag '{tag}')" if tag else "")
 
         # Read-side injection flagging, same as lorebook/memory injections.
         await _flag_injection_content(self.user_id, instructions, f"passenger:{n}:instructions")
@@ -254,6 +256,16 @@ class PassengerHandler:
                             model_requested=call_model,
                             failover_attempt=attempt_no,
                         )
+                        # Answered, after a failure: the player is told what
+                        # failed, as for every other call.
+                        if failed:
+                            _note_fallback(
+                                self.body_json,
+                                _fallback_notice(
+                                    failed, candidate.endpoint_name, call_model,
+                                    attempt.default_retry, section, model,
+                                ),
+                            )
                         summary = (
                             f"'{candidate.endpoint_name}' on {call_model}"
                             + (f" after {attempt_no} failover(s)" if attempt_no else "")
@@ -299,7 +311,7 @@ class PassengerHandler:
         )
         # The script gets nothing and the request goes on; the player is told.
         _note_failed_call(
-            self.body_json, "A Passenger call" + (f" (tag '{tag}')" if tag else ""),
+            self.body_json, section[0:1].upper() + section[1:],
             failed, "The script that asked for it got nothing.",
         )
         return None, last_error
@@ -314,15 +326,17 @@ async def _resolve_chain(
     """Ordered failover chain for one Passenger call.
 
     A non-empty tag resolves to the user's enabled endpoints carrying that
-    role tag; an empty tag, or a tag nothing matches, falls back to the
-    user's default endpoint chain — the verification per-rule -> global
-    precedent. Returns ``FailoverEndpoint`` candidates with their parameter
-    layers already read, so the session can close before any upstream call.
+    role tag, each followed by the endpoint it links to as its failover. An
+    empty tag, or a tag nothing matches, starts on the user's default
+    endpoint -- the one the main reply goes to, found the same way
+    (`_resolve_user_default_endpoint`). Returns ``FailoverEndpoint``
+    candidates with their parameter layers already read, so the session can
+    close before any upstream call.
     """
     from app.services.routing import (
         _build_failover_chain,
         _endpoint_to_candidate,
-        _resolve_default_endpoint,
+        _resolve_user_default_endpoint,
         resolve_endpoints_by_tag,
         with_failover_links,
     )
@@ -346,7 +360,7 @@ async def _resolve_chain(
                 metadata={"requested_tag": tag},
             )
 
-    primary = await _resolve_default_endpoint(db, user_id)
+    primary = await _resolve_user_default_endpoint(db, user_id)
     if primary is None:
         return []
     return await _build_failover_chain(db, primary, user_id)

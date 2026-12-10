@@ -336,7 +336,7 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
 
             plan = compaction_mod.plan(messages, compaction, budget_tokens)
             if plan.needs_summary and plan.fold_through > 0:
-                summary = await compaction_mod.summarize(
+                summary, fallback, failed_why = await compaction_mod.summarize(
                     chain,
                     model,
                     user_layer,
@@ -344,6 +344,11 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
                     str(compaction.get("summary") or ""),
                 )
                 usage_totals["llm_calls"] += 1
+                # The context summary is a call like any other: answered by a
+                # later attempt, the pane says so.
+                if fallback and fallback not in told:
+                    told.add(fallback)
+                    yield "error", {"code": "upstream_fallback", "message": fallback, "terminal": False}
                 if summary:
                     compaction = compaction_mod.apply(compaction, summary, plan.fold_through)
                     messages = compaction_mod.trim_stored(messages, plan.fold_through)
@@ -351,12 +356,13 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
                     plan = compaction_mod.plan(messages, compaction, budget_tokens)
                 else:
                     # Fail open, but never silently: the turn continues on
-                    # elision alone and the user is told the context is thinner.
+                    # elision alone, and the user is told the context is
+                    # thinner and what went wrong.
                     yield "error", {
                         "code": "compaction_failed",
                         "message": (
-                            "Could not summarise the earlier part of this conversation; "
-                            "continuing with older tool results elided."
+                            "Could not summarise the earlier part of this conversation "
+                            f"({failed_why}); continuing with older tool results elided."
                         ),
                         "terminal": False,
                     }

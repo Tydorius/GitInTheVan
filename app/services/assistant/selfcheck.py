@@ -1206,11 +1206,27 @@ async def _report_routing(ctx: Any, args: dict[str, Any]) -> list[CheckResult]:
             await db.execute(
                 select(ApiKey)
                 .where(ApiKey.user_id == ctx.user_id, ApiKey.is_active.is_(True))
-                .options(selectinload(ApiKey.endpoint))
             )
         ).scalars().all()
+        # A key's pin is read the way routing reads it: an endpoint that is
+        # not this user's, or is disabled, does not resolve.
+        pinned_ids = [k.endpoint_id for k in keys if k.endpoint_id]
+        pinned_rows = (
+            (
+                await db.execute(
+                    select(Endpoint).where(
+                        Endpoint.id.in_(pinned_ids),
+                        Endpoint.user_id == ctx.user_id,
+                        Endpoint.enabled.is_(True),
+                    )
+                )
+            ).scalars().all()
+            if pinned_ids
+            else []
+        )
+        pinned = {ep.id: ep.name for ep in pinned_rows}
         for k in keys:
-            routed_to = k.endpoint.name if k.endpoint else (default_ep.name if default_ep else None)
+            routed_to = pinned.get(k.endpoint_id or "") or (default_ep.name if default_ep else None)
             results.append(
                 CheckResult(
                     name=f"api key: {k.label}",

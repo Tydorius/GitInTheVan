@@ -178,7 +178,8 @@ async def resolve_routing_by_rule(
     """Resolve a scenario rule's endpoints and the model it names.
 
     Returns (chain, model, user layer) or None. The chain is the endpoint the
-    rule resolves to, then the ones linked to it as failovers; `model` is the
+    rule names, else the default endpoint -- found the way the main reply
+    finds it -- then the ones linked to it as failovers; `model` is the
     rule's own, blank when it names none, and the endpoint's Default Model is
     then the call's to use. The endpoint's and the model's parameters are
     resolved by the call for each attempt, because a failover endpoint carries
@@ -186,7 +187,11 @@ async def resolve_routing_by_rule(
     """
     from app.models.endpoint import Endpoint
     from app.models.user_settings import UserSettings
-    from app.services.routing import _endpoint_to_candidate, with_failover_links
+    from app.services.routing import (
+        _endpoint_to_candidate,
+        _resolve_user_default_endpoint,
+        with_failover_links,
+    )
 
     endpoint = None
     if rule.endpoint_id:
@@ -200,19 +205,7 @@ async def resolve_routing_by_rule(
         endpoint = ep_result.scalar_one_or_none()
 
     if endpoint is None:
-        settings_result = await db.execute(
-            select(UserSettings).where(UserSettings.user_id == user_id)
-        )
-        user_settings = settings_result.scalar_one_or_none()
-        if user_settings and user_settings.default_endpoint_id:
-            ep_result = await db.execute(
-                select(Endpoint).where(
-                    Endpoint.id == user_settings.default_endpoint_id,
-                    Endpoint.user_id == user_id,
-                    Endpoint.enabled.is_(True),
-                )
-            )
-            endpoint = ep_result.scalar_one_or_none()
+        endpoint = await _resolve_user_default_endpoint(db, user_id)
 
     if endpoint is None:
         return None

@@ -605,9 +605,10 @@ class TestAMapStage:
 
 
 class TestAPassengerCall:
-    """A Passenger call's result goes to the script that asked for it, so the
-    player is told nothing while it answers. When every attempt fails the
-    reply says so: the script got nothing, and that must be visible."""
+    """A Passenger call's result goes to the script that asked for it, so a
+    failure would leave no trace. When every attempt fails the reply says so:
+    the script got nothing. When a later attempt answers, the reply says that
+    too, as it does for every other call."""
 
     async def test_the_script_s_model_then_the_endpoint_s_default_model(self, admin_client, httpx_mock):
         client, _, _ = admin_client
@@ -623,7 +624,11 @@ class TestAPassengerCall:
         assert (text, outcome) == ("ok", "'Psg A' on a-default after 1 failover(s), 2 chars")
         assert upstream.sent == [("a", "fancy"), ("a", "a-default")]
         assert [row["failover_attempt"] for row in body["_gitv_metrics"]["rows_llm"]] == [0, 1]
-        assert "_gitv_pending_notices" not in body
+        assert body["_gitv_pending_notices"] == [
+            "[OOC: GitV: model 'fancy' failed on endpoint 'Psg A' (HTTP 500: down (500)); "
+            "fell back to default model 'a-default' for a Passenger call (tag 'tool_use')]"
+        ]
+        assert "endpoint_fallback" in _stage_names(body)
 
     async def test_it_follows_the_endpoint_s_failover_link(self, admin_client, httpx_mock):
         client, _, _ = admin_client
@@ -641,6 +646,43 @@ class TestAPassengerCall:
 
         assert text == "ok"
         assert upstream.sent == [("a", "fancy"), ("b", "fancy")]
+        assert body["_gitv_pending_notices"] == [
+            "[OOC: GitV: model 'fancy' failed on endpoint 'Psg A' (HTTP 500: down (500)); "
+            "fell back to endpoint 'Psg B' for a Passenger call (tag 'tool_use')]"
+        ]
+
+    async def test_with_no_tag_it_starts_on_the_default_endpoint(self, admin_client, httpx_mock):
+        """Not on the first enabled endpoint by Priority, which is a different
+        one here: the default endpoint is the one the main reply goes to."""
+        client, _, _ = admin_client
+        uid = await _me(client)
+        await _make_endpoint(client, "Prio A", "a.test", priority=1, default_model="a-default")
+        chosen = await _make_endpoint(client, "Chosen", "b.test", priority=9, default_model="b-default")
+        put = await client.put("/api/settings", json={"default_endpoint_id": chosen})
+        assert put.status_code == 200, put.text
+        upstream = _Upstream(httpx_mock, "a", "b")
+        body = _traced_body(uid)
+
+        text, _ = await (await _handler(body, uid)).call(tag="", instructions="i", context="c", model="")
+
+        assert text == "ok"
+        assert upstream.sent == [("b", "b-default")]
+
+    async def test_a_tag_that_matches_nothing_starts_on_the_default_endpoint(self, admin_client, httpx_mock):
+        client, _, _ = admin_client
+        uid = await _me(client)
+        await _make_endpoint(client, "Prio A", "a.test", priority=1, default_model="a-default")
+        chosen = await _make_endpoint(client, "Chosen", "b.test", priority=9, default_model="b-default")
+        put = await client.put("/api/settings", json={"default_endpoint_id": chosen})
+        assert put.status_code == 200, put.text
+        upstream = _Upstream(httpx_mock, "a", "b")
+        body = _traced_body(uid)
+
+        text, _ = await (await _handler(body, uid)).call(tag="nobody", instructions="i", context="c", model="")
+
+        assert text == "ok"
+        assert upstream.sent == [("b", "b-default")]
+        assert "passenger_tag_fallback" in _stage_names(body)
 
     async def test_when_every_attempt_fails_it_still_resolves_to_null(self, admin_client, httpx_mock):
         client, _, _ = admin_client
@@ -678,6 +720,22 @@ class TestAPassengerCall:
             await handler.call(tag="tool_use", instructions="i", context="c", model="fancy")
 
         assert len(body["_gitv_metrics"]["rows_llm"]) == 2
+        assert len(body["_gitv_pending_notices"]) == 1
+
+    async def test_a_call_answered_by_a_later_attempt_is_written_once(self, admin_client, httpx_mock):
+        """A script may ask several times for what keeps failing on its first
+        attempt. The player is told once."""
+        client, _, _ = admin_client
+        uid = await _me(client)
+        await _make_endpoint(client, "Psg A", "a.test", role_tag="tool_use", default_model="a-default")
+        _Upstream(httpx_mock, "a", failing={("a", "fancy"): 500})
+        body = _traced_body(uid)
+        handler = await _handler(body, uid)
+
+        for _ in range(2):
+            await handler.call(tag="tool_use", instructions="i", context="c", model="fancy")
+
+        assert len(body["_gitv_metrics"]["rows_llm"]) == 4
         assert len(body["_gitv_pending_notices"]) == 1
 
     async def test_a_reason_with_a_bracket_cannot_end_the_note_early(self, admin_client, httpx_mock):
@@ -940,15 +998,58 @@ class TestTheScenarioSummarizer:
             "The scenario was sent as it was.]"
         ]
 
+    async def _rule_with_no_endpoint(self, client) -> ScenarioRule:
+        created = await client.post("/api/scenario-rules", json={
+            "name": "Compress", "fire_position": "pre", "model": "fancy", "prompt": "Summarize.",
+        })
+        assert created.status_code == 201, created.text
+        async with TestSessionLocal() as db:
+            return (await db.execute(
+                select(ScenarioRule).where(ScenarioRule.id == created.json()["id"])
+            )).scalar_one()
+
+    async def test_with_no_endpoint_of_its_own_it_uses_the_default_endpoint(self, admin_client, httpx_mock):
+        """The one the main reply goes to -- not the first enabled endpoint by
+        Priority, which is a different one here."""
+        client, _, _ = admin_client
+        await _endpoint(client, "Prio A", "prio-a", priority=1, default_model="a-model")
+        chosen = await _endpoint(client, "Chosen", "chosen", priority=9, default_model="chosen-model")
+        rule = await self._rule_with_no_endpoint(client)
+        put = await client.put("/api/settings", json={"default_endpoint_id": chosen["id"]})
+        assert put.status_code == 200, put.text
+        upstream = _Upstream(httpx_mock, "prio-a", "chosen", ok_content={"chosen": "Days pass."})
+
+        summary, body = await self._summarize(rule)
+
+        assert summary == "Days pass."
+        assert upstream.sent == [("chosen", "fancy")]
+        assert _notices(body) == []
+
+    async def test_with_no_endpoint_and_no_default_it_runs_where_the_main_reply_does(self, admin_client, httpx_mock):
+        """Until 0.55.0 the rule did not run at all when no default endpoint
+        was chosen. It now uses the first enabled endpoint by Priority, as the
+        main reply does."""
+        client, _, _ = admin_client
+        await _endpoint(client, "Prio A", "prio-a", priority=1, default_model="a-model")
+        await _endpoint(client, "Prio B", "prio-b", priority=9, default_model="b-model")
+        rule = await self._rule_with_no_endpoint(client)
+        upstream = _Upstream(httpx_mock, "prio-a", "prio-b", ok_content={"prio-a": "Days pass."})
+
+        summary, body = await self._summarize(rule)
+
+        assert summary == "Days pass."
+        assert upstream.sent == [("prio-a", "fancy")]
+        assert _notices(body) == []
+
 
 class TestALexiconCompile:
-    """The compile picks the endpoint it starts on: the lexicon pick, else the
-    summarizer's, else the default. What a failure does from there is that
-    endpoint's own setting; the compile no longer moves on to the others."""
+    """The compile starts on the lexicon pick, else the default endpoint --
+    the one the main reply goes to. What a failure does from there is that
+    endpoint's own setting; the compile moves on to no other."""
 
     async def _pick(self, client, **lexicon_fields: Any) -> dict:
         """A lexicon pick, beside the summarizer's endpoint and the default
-        one, which a failing compile used to move on to."""
+        one, neither of which a failing compile moves on to."""
         driver = await _endpoint(client, "Driver", "driver")
         summ = await _endpoint(client, "Summ", "summ")
         lex = await _endpoint(client, "Lex", "lex", default_model="lex-model", **lexicon_fields)
@@ -1012,24 +1113,93 @@ class TestALexiconCompile:
         )
         assert await _lexicon_books(await _me(client)) == []
 
-    async def test_with_no_pick_the_compile_still_starts_on_the_summarizer_s_endpoint(
+    async def test_with_no_pick_the_compile_starts_on_the_default_endpoint(
         self, admin_client, httpx_mock, proxy_settings
     ):
-        """Which endpoint the compile starts on is unchanged."""
+        """The summarizer's endpoint belongs to the summarizer. Until 0.55.0
+        the compile started on it whenever no lexicon endpoint was picked."""
         client, _, api_key = admin_client
-        driver = await _endpoint(client, "Driver", "driver")
+        driver = await _endpoint(client, "Driver", "driver", default_model="driver-model")
         summ = await _endpoint(client, "Summ", "summ", default_model="summ-model")
         put = await client.put("/api/settings", json={"default_endpoint_id": driver["id"]})
         assert put.status_code == 200, put.text
         put = await client.put("/api/summarization/settings", json={"summarization_endpoint_id": summ["id"]})
         assert put.status_code == 200, put.text
-        upstream = _Upstream(httpx_mock, "driver", "summ", ok_content={"summ": LEXICON_PROFILE})
+        upstream = _Upstream(httpx_mock, "driver", "summ", ok_content={"driver": LEXICON_PROFILE})
 
         reply = await self._compile(client, api_key)
 
-        assert upstream.sent == [("summ", "summ-model"), ("driver", "test-model")]
-        assert reply == "ok"
+        assert upstream.sent == [("driver", "driver-model"), ("driver", "test-model")]
+        assert "[OOC: GitV:" not in reply
+        books = await _lexicon_books(await _me(client))
+        assert [(book.name, [entry.name for entry in book.entries]) for book in books] == [
+            ("Chat Lexicon (chat-lex)", ["Ironhold"])
+        ]
+
+    async def test_with_no_pick_it_is_the_default_endpoint_not_the_first_by_priority(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """A different endpoint here. "The default endpoint" means the one the
+        main reply goes to, not the first enabled one by Priority."""
+        client, _, api_key = admin_client
+        await _endpoint(client, "Prio A", "prio-a", priority=1, default_model="a-model")
+        chosen = await _endpoint(client, "Chosen", "chosen", priority=9, default_model="chosen-model")
+        put = await client.put("/api/settings", json={"default_endpoint_id": chosen["id"]})
+        assert put.status_code == 200, put.text
+        upstream = _Upstream(httpx_mock, "prio-a", "chosen", ok_content={"chosen": LEXICON_PROFILE})
+
+        await self._compile(client, api_key)
+
+        assert upstream.sent == [("chosen", "chosen-model"), ("chosen", "test-model")]
+
+    async def test_with_no_pick_and_no_default_it_starts_where_the_main_reply_does(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """No default endpoint chosen: the first enabled one by Priority, as
+        for the main reply."""
+        client, _, api_key = admin_client
+        await _endpoint(client, "Prio A", "prio-a", priority=1, default_model="a-model")
+        await _endpoint(client, "Prio B", "prio-b", priority=9, default_model="b-model")
+        upstream = _Upstream(httpx_mock, "prio-a", "prio-b", ok_content={"prio-a": LEXICON_PROFILE})
+
+        await self._compile(client, api_key)
+
+        assert upstream.sent == [("prio-a", "a-model"), ("prio-a", "test-model")]
+
+    async def test_a_pick_that_is_disabled_starts_on_the_default_endpoint(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        client, _, api_key = admin_client
+        lex = await self._pick(client)
+        disabled = await client.put(f"/api/endpoints/{lex['id']}", json={"enabled": False})
+        assert disabled.status_code == 200, disabled.text
+        upstream = _Upstream(
+            httpx_mock, "driver", "summ", "lex", ok_content={"driver": LEXICON_PROFILE}
+        )
+
+        await self._compile(client, api_key)
+
+        assert upstream.sent == [("driver", "gpt-4"), ("driver", "test-model")]
         assert len(await _lexicon_books(await _me(client))) == 1
+
+    async def test_a_reply_that_cannot_be_read_is_written_into_the_reply(
+        self, admin_client, httpx_mock, proxy_settings
+    ):
+        """The endpoint answered. The answer was not an entry, so nothing was
+        written, and that must not look like a compile that happened."""
+        client, _, api_key = admin_client
+        await self._pick(client)
+        upstream = _Upstream(httpx_mock, "driver", "summ", "lex", ok_content={"lex": "Here you go."})
+
+        reply = await self._compile(client, api_key)
+
+        assert upstream.sent == [("lex", "lex-model"), ("driver", "test-model")]
+        assert reply == (
+            "ok\n\n[OOC: GitV: The lexicon compile failed: model 'lex-model' failed on endpoint 'Lex' "
+            "(it replied, but not in a form that could be read as an entry). "
+            "Nothing was written for 'Ironhold'.]"
+        )
+        assert await _lexicon_books(await _me(client)) == []
 
 
 class TestACantripDraft:
@@ -1180,6 +1350,79 @@ class TestTheAssistant:
             "fell back to endpoint 'Assistant Backup' with model 'backup-model' for the assistant call"
         )
         assert _first(frames, "assistant_message")["content"] == "From the backup."
+
+    async def _fill(self, client, conversation_id: str, turns: int = 5) -> None:
+        """Long turns, so the next one has more behind it than the budget keeps."""
+        for _ in range(turns):
+            resp = await client.post(
+                f"/api/assistant/conversations/{conversation_id}/message",
+                json={"content": "We discuss the lorebook. " * 190, "route": {"page": "/cantrips"}},
+            )
+            assert resp.status_code == 200, resp.text
+
+    @staticmethod
+    def _summary_upstream(httpx_mock, fail_models: set[str]) -> None:
+        """Answers the Assistant from one table; a context summary on one of
+        `fail_models` gets a 500."""
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            is_summary = body["messages"][0]["content"].startswith("You are compacting")
+            if is_summary and body["model"] in fail_models:
+                return httpx.Response(500, json={"error": {"message": "overloaded"}})
+            content = "- the lorebook was discussed" if is_summary else "ok"
+            return httpx.Response(
+                200, json={"choices": [{"message": {"role": "assistant", "content": content}}]}
+            )
+
+        httpx_mock.add_callback(
+            answer, url="http://assistant.test/v1/chat/completions", is_reusable=True
+        )
+
+    async def test_a_context_summary_answered_by_a_later_attempt_is_said_in_the_pane(
+        self, admin_client, httpx_mock
+    ):
+        """The summary that folds old messages is a call like any other."""
+        client, _, _ = admin_client
+        conversation_id = await self._on(client)
+        config = await client.put("/api/assistant/config", json={"context_tokens": 4000})
+        assert config.status_code == 200, config.text
+        self._summary_upstream(httpx_mock, fail_models={"fancy"})
+        await self._fill(client, conversation_id)
+
+        frames = await self._send(client, conversation_id)
+
+        assert _names(frames) == ["meta", "error", "assistant_message", "usage", "done"]
+        assert _first(frames, "error") == {
+            "code": "upstream_fallback",
+            "message": "model 'fancy' failed on endpoint 'Assistant EP' (HTTP 500: overloaded); "
+                       "fell back to default model 'test-model' for the Assistant's context summary",
+            "terminal": False,
+        }
+        assert _first(frames, "assistant_message")["content"] == "ok"
+
+    async def test_a_context_summary_that_cannot_run_says_what_failed(self, admin_client, httpx_mock):
+        client, _, _ = admin_client
+        conversation_id = await self._on(client)
+        config = await client.put("/api/assistant/config", json={"context_tokens": 4000})
+        assert config.status_code == 200, config.text
+        self._summary_upstream(httpx_mock, fail_models={"fancy", "test-model"})
+        await self._fill(client, conversation_id)
+
+        frames = await self._send(client, conversation_id)
+
+        assert _names(frames) == ["meta", "error", "assistant_message", "usage", "done"]
+        assert _first(frames, "error") == {
+            "code": "compaction_failed",
+            "message": (
+                "Could not summarise the earlier part of this conversation "
+                "(model 'fancy' failed on endpoint 'Assistant EP' (HTTP 500: overloaded); "
+                "model 'test-model' failed on endpoint 'Assistant EP' (HTTP 500: overloaded)); "
+                "continuing with older tool results elided."
+            ),
+            "terminal": False,
+        }
+        assert _first(frames, "assistant_message")["content"] == "ok"
 
     async def test_a_tool_loop_that_fails_over_in_every_round_is_told_once(self, admin_client, httpx_mock):
         """Each round is a call of its own and can reach the same fallback. The

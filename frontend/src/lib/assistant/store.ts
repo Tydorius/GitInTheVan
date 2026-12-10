@@ -93,7 +93,7 @@ export async function loadConfig(): Promise<void> {
 // Conversation transcript projection
 // ---------------------------------------------------------------------------
 
-export type ChatItemKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'system_note' | 'compacted_divider'
+export type ChatItemKind = 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'system_note' | 'compacted_divider' | 'notice'
 
 /** One row in the pane's transcript, projected from the OpenAI-format
  * `messages` the API stores (see `AssistantConversation.messages`). */
@@ -405,6 +405,9 @@ function appendItem(item: ChatItem): void {
   active.set({ ...conv, items: [...conv.items, item] })
 }
 
+// Ids for the notices a turn reports as it goes.
+let noticeSeq = 0
+
 export function handleEvent(name: string, data: any): void {
   const conv = get(active)
 
@@ -428,7 +431,15 @@ export function handleEvent(name: string, data: any): void {
         })
       }
       for (const tc of data.tool_calls || []) {
-        items.push({ kind: 'tool_call', id: `live-call-${tc.id}`, call_id: tc.id, name: tc.name, args: tc.args })
+        // Read the way a stored message is projected (`projectMessages`): the
+        // call arrives OpenAI-shaped, and a row built from `tc.name` has none.
+        items.push({
+          kind: 'tool_call',
+          id: `live-call-${tc.id}`,
+          call_id: tc.id,
+          name: tc.function?.name ?? tc.name,
+          args: toolCallArgs(tc),
+        })
       }
       active.set({ ...conv, items })
       break
@@ -479,11 +490,13 @@ export function handleEvent(name: string, data: any): void {
 
     case 'usage': {
       if (!conv) break
+      // The event carries this turn's numbers under the conversation's own
+      // field names (`prompt_tokens`, not `total_prompt_tokens`).
       active.set({
         ...conv,
         usage: {
-          prompt_tokens: data.total_prompt_tokens ?? conv.usage.prompt_tokens,
-          completion_tokens: data.total_completion_tokens ?? conv.usage.completion_tokens,
+          prompt_tokens: data.prompt_tokens ?? conv.usage.prompt_tokens,
+          completion_tokens: data.completion_tokens ?? conv.usage.completion_tokens,
           llm_calls: data.llm_calls ?? conv.usage.llm_calls,
           tool_calls: data.tool_calls ?? conv.usage.tool_calls,
         },
@@ -492,10 +505,21 @@ export function handleEvent(name: string, data: any): void {
     }
 
     case 'error': {
+      // A non-terminal error -- a failed context summary, an answer that came
+      // from a later attempt -- belongs in the transcript where it happened,
+      // so the reply that follows is read as the one it announces. It does not
+      // end the turn: the stream's own end does.
+      if (data?.terminal === false) {
+        noticeSeq += 1
+        appendItem({
+          kind: 'notice',
+          id: `live-notice-${noticeSeq}`,
+          content: data?.message || data?.code || 'Assistant notice',
+        })
+        break
+      }
       lastError.set(data?.message || data?.code || 'Assistant error')
-      // A non-terminal error -- a failed compaction, an answer that came from
-      // a later attempt -- does not end the turn. The stream's own end does.
-      if (data?.terminal !== false) busy.set(false)
+      busy.set(false)
       break
     }
 

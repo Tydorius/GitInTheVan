@@ -259,6 +259,9 @@ th { color: var(--text-dim); font-size: 12px; text-transform: uppercase; }
 
 .system-note { font-size: 11px; color: var(--text-dim); font-style: italic; padding: 2px 4px; }
 
+/* Something the turn wants said before the reply that follows it: a context summary that did not run, an answer from a later attempt. */
+.assistant-note { font-size: 11px; line-height: 1.45; color: var(--warn); background: rgba(255, 180, 67, 0.08); border-left: 2px solid var(--warn); border-radius: 0 var(--radius) var(--radius) 0; padding: 5px 8px; }
+
 .context-divider { display: flex; align-items: center; gap: 8px; color: var(--text-dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; margin: 4px 0; }
 .context-divider::before, .context-divider::after { content: ''; flex: 1; border-top: 1px dashed var(--border); }
 

@@ -127,51 +127,35 @@ async def load_lexicon_endpoints(
 ) -> tuple[UserSettings | None, list[Endpoint]]:
     """The endpoint a lexicon call starts on, then the ones linked to it as failovers.
 
-    The start is the dedicated lexicon pick, else the summarizer's endpoint
-    (same long-context summarizing shape), else the default endpoint, else the
-    first enabled endpoint. What follows is what the user linked: an endpoint
-    that fails hands over only as its own On failure settings say.
+    The start is the lexicon pick, else the default endpoint -- found the way
+    the main reply finds it (`_resolve_user_default_endpoint`), as every other
+    call that has no pick of its own does. Nothing else is tried because a
+    setting is blank: an endpoint that fails hands over only as its own On
+    failure settings say.
 
     A user with no settings row yet (never opened Settings) gets the defaults:
-    enabled, first-enabled-endpoint start. The enabled check lives in the
-    caller so it can distinguish "disabled" from "no row".
+    enabled, and the default endpoint. The enabled check lives in the caller
+    so it can distinguish "disabled" from "no row".
     """
-    from app.services.routing import with_failover_links
+    from app.services.routing import _resolve_user_default_endpoint, with_failover_links
 
     settings = (
         await db.execute(select(UserSettings).where(UserSettings.user_id == user_id))
     ).scalar_one_or_none()
 
-    candidate_ids: list[str] = []
-    if settings is not None:
-        candidate_ids = [
-            cid for cid in (
-                settings.lexicon_endpoint_id,
-                settings.summarization_endpoint_id,
-                settings.default_endpoint_id,
-            ) if cid
-        ]
     start: Endpoint | None = None
-    if candidate_ids:
-        rows = (
-            await db.execute(
-                select(Endpoint).where(
-                    Endpoint.id.in_(candidate_ids),
-                    Endpoint.user_id == user_id,
-                )
-            )
-        ).scalars().all()
-        by_id = {e.id: e for e in rows if e.enabled}
-        start = next((by_id[cid] for cid in candidate_ids if cid in by_id), None)
-
-    if start is None:
+    if settings is not None and settings.lexicon_endpoint_id:
         start = (
             await db.execute(
-                select(Endpoint)
-                .where(Endpoint.user_id == user_id, Endpoint.enabled.is_(True))
-                .order_by(Endpoint.priority, Endpoint.created_at)
+                select(Endpoint).where(
+                    Endpoint.id == settings.lexicon_endpoint_id,
+                    Endpoint.user_id == user_id,
+                    Endpoint.enabled.is_(True),
+                )
             )
-        ).scalars().first()
+        ).scalar_one_or_none()
+    if start is None:
+        start = await _resolve_user_default_endpoint(db, user_id)
 
     if start is None:
         return settings, []
@@ -518,6 +502,20 @@ async def run_lexicon_compile(
         debug_capture(body_json, "lexicon_compiler", "Lexicon Compiler",
                       detail="Failed: output did not parse to a usable entry; nothing written",
                       metadata=result)
+        # The endpoint answered and the answer could not be used. That is a
+        # compile that did not happen, and the player is told as for a call
+        # that failed on every attempt.
+        from app.services.upstream import _note_failed_call
+
+        _note_failed_call(
+            body_json, "The lexicon compile",
+            [{
+                "endpoint": str(info.get("endpoint") or "the endpoint"),
+                "model": str(info.get("model") or ""),
+                "error": "it replied, but not in a form that could be read as an entry",
+            }],
+            f"Nothing was written for '{name_arg}'.",
+        )
         return result
 
     try:

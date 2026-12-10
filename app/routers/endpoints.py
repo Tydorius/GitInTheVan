@@ -296,6 +296,7 @@ async def create_endpoint(
         db.add(row)
     await db.commit()
 
+    # owner-scope: the row this route has just written, for the caller
     result = await db.execute(
         select(Endpoint).where(Endpoint.id == endpoint.id).options(selectinload(Endpoint.models))
     )
@@ -363,6 +364,7 @@ async def update_endpoint(
 
     await db.commit()
 
+    # owner-scope: the row this route has just written, for the caller
     result = await db.execute(
         select(Endpoint).where(Endpoint.id == endpoint.id).options(selectinload(Endpoint.models))
     )
@@ -441,6 +443,7 @@ async def duplicate_endpoint(
         )
     await db.commit()
 
+    # owner-scope: the copy this route has just written, for the caller
     refreshed = await db.execute(
         select(Endpoint).where(Endpoint.id == copy.id).options(selectinload(Endpoint.models))
     )

@@ -183,10 +183,11 @@ class TestSummarize:
             url=f"{MOCK_URL}/v1/chat/completions",
             json={"choices": [{"message": {"role": "assistant", "content": "- decided X"}}]},
         )
-        summary = await compaction.summarize(
+        summary, fallback, failed_why = await compaction.summarize(
             chain, "test-model", [], [{"role": "user", "content": "hello"}], ""
         )
         assert summary == "- decided X"
+        assert (fallback, failed_why) == ("", "")
         assert len(httpx_mock.get_requests()) == 1
 
         sent = json.loads(httpx_mock.get_requests()[0].content)
@@ -216,7 +217,7 @@ class TestSummarize:
         )
         assert await compaction.summarize(
             chain, "test-model", [], [{"role": "user", "content": "x"}], ""
-        ) is None
+        ) == (None, "", "model 'test-model' failed on endpoint 'Compactor' (HTTP 500: nope)")
 
     @pytest.mark.asyncio
     async def test_empty_content_is_treated_as_a_failure(self, admin_client, httpx_mock):
@@ -228,13 +229,50 @@ class TestSummarize:
         )
         assert await compaction.summarize(
             chain, "test-model", [], [{"role": "user", "content": "x"}], ""
-        ) is None
+        ) == (None, "", "the reply was empty")
 
     @pytest.mark.asyncio
     async def test_nothing_to_fold_short_circuits(self, admin_client, httpx_mock):
         client, _, _ = admin_client
         chain = await _chain(client)
-        assert await compaction.summarize(chain, "m", [], [], "prior") == "prior"
+        assert await compaction.summarize(chain, "m", [], [], "prior") == ("prior", "", "")
+
+    @pytest.mark.asyncio
+    async def test_a_summary_answered_by_a_later_attempt_says_which(self, admin_client, httpx_mock):
+        """The context summary is reported like every other call: what failed
+        and what answered in its place."""
+        from sqlalchemy import select
+
+        from app.models.endpoint import Endpoint
+        from app.services.assistant.store import async_session
+        from app.services.routing import _build_failover_chain
+        from tests.test_endpoint_failure import _endpoint, _link
+
+        client, _, _ = admin_client
+        first = await _endpoint(client, "Compactor", "compact", retry_with_default_model=False)
+        second = await _endpoint(client, "Compactor Backup", "compact-b")
+        await _link(client, first, second)
+        httpx_mock.add_response(
+            url="http://compact.test/v1/chat/completions", status_code=500, json={"error": "down"}
+        )
+        httpx_mock.add_response(
+            url="http://compact-b.test/v1/chat/completions",
+            json={"choices": [{"message": {"content": "- from the backup"}}]},
+        )
+        async with async_session() as db:
+            row = (await db.execute(select(Endpoint).where(Endpoint.id == first["id"]))).scalar_one()
+            chain = await _build_failover_chain(db, row, row.user_id)
+
+        summary, fallback, failed_why = await compaction.summarize(
+            chain, "test-model", [], [{"role": "user", "content": "x"}], ""
+        )
+
+        assert summary == "- from the backup"
+        assert fallback == (
+            "model 'test-model' failed on endpoint 'Compactor' (HTTP 500: down); "
+            "fell back to endpoint 'Compactor Backup' for the Assistant's context summary"
+        )
+        assert failed_why == ""
 
 
 async def _chain(client, **fields):

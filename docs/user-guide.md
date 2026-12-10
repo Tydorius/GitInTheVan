@@ -16,11 +16,11 @@ GitInTheVan uses van-themed terminology for the LLM roles in the pipeline:
 >
 > Screenshots of the main pages were captured on **2026-08-31 against 0.24.0**,
 > except the Metrics page, which dates from **2026-11-18 against 0.31.0**, the
-> Chat Lexicon settings card, the cantrip auto-install admin toggle and the
-> Assistant pane's cantrip drafts list, which date from **2026-11-18 against
-> 0.32.0**, the Maps stage-editor options, which date from **2026-11-18
-> against 0.33.0**, and the lorebook Positions editor, which dates from
-> **2026-11-18 against 0.35.0**.
+> cantrip auto-install admin toggle and the Assistant pane's cantrip drafts
+> list, which date from **2026-11-18 against 0.32.0**, the Chat Lexicon
+> settings card, which dates from **2026-12-10 against 0.55.0**, the Maps
+> stage-editor options, which date from **2026-11-18 against 0.33.0**, and the
+> lorebook Positions editor, which dates from **2026-11-18 against 0.35.0**.
 > A few images of individual dialogs and panels still date from **2026-07-08,
 > against 0.16.x** — those show the tool working the same way, but the
 > surrounding UI may have moved on.
@@ -390,9 +390,10 @@ and what answered:
 ```
 
 The note is added after verification, and GitInTheVan strips its own notes
-out of the history the client sends back, so no model ever reads one. The
-other calls add the same note, naming the call: `for the 'No purple prose'
-check`, `for stage 1 'Plan' of map 'Routed'`, `for the summary`.
+out of the history the client sends back, so no model ever reads one. Every
+call adds the same note, naming the call: `for the 'No purple prose'
+check`, `for stage 1 'Plan' of map 'Routed'`, `for the summary`, `for a
+Passenger call (tag 'tool_use')`. The same note is not repeated in one reply.
 
 **When every attempt has failed, the failure is the reply.** A chat client
 shows an HTTP error as a generic failure of its own, so GitInTheVan answers
@@ -413,6 +414,14 @@ verification judge, map stages and the check of their output, Passenger
 calls, the chat summarizer, a scenario rule's summarizer, the lexicon
 compile, a cantrip draft and the Assistant.
 
+**Which endpoint a call starts on.** Each feature uses the endpoint picked
+for it. With none picked it uses the **default endpoint**, the one the main
+reply goes to — your first enabled endpoint by Priority when you have not
+chosen one. That is true of a map stage, a Passenger call, a scenario rule's
+summary, a lexicon compile and a cantrip draft. Three features run only on
+the endpoint picked for them and never use the default: the verification
+judge, the chat summarizer and the Assistant.
+
 **A step that could not run says so.** A few calls do not stop the reply when
 they fail, and none of them used to leave a trace in it. Each now adds a note
 naming what failed and what happens instead:
@@ -422,7 +431,7 @@ naming what failed and what happens instead:
 [OOC: GitV: The summary failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key). The conversation went on without a new summary.]
 ```
 
-Four things are as they were:
+Three things are as they were:
 
 - A **verification judge** that cannot run does not block the reply. The
   reply is returned unchecked, the note says so, and the
@@ -432,10 +441,10 @@ Four things are as they were:
 - A **tagged** map stage or Passenger call still tries each endpoint that
   carries its tag, in **Priority** order. The tag is the choice you made for
   that call; each endpoint then follows its own **On failure** settings.
-- The **lexicon** compile picks the endpoint it starts on as before: the
-  lexicon pick, else the summarizer's endpoint, else the default. It no
-  longer moves on to the others when that endpoint fails. Link them under
-  **Failover endpoint** if you want it to.
+
+A **lexicon** compile that fails writes nothing, and the note says so —
+whether the call failed on every attempt or answered with text that could
+not be read as an entry.
 
 The **Assistant** reports its failures in its own pane, not in a chat: the
 error names every attempt that failed, and when an answer comes from a later
@@ -1395,9 +1404,11 @@ Action commands look like command tags but carry free text instead of on/off. Th
 | `<LEXICON:name>` | Compiles a lorebook entry for the named thing — a character, creature, item, spell, place or faction — from the conversation via one side LLM call, and files it in a **per-chat lexicon lorebook**. The entry surfaces in later scenes when its keys are mentioned. Re-running the command for the same name revises the entry. |
 | `<CANTRIP:description>` | Queues a cantrip draft for the **Assistant pane** (a badge appears on the pane). Starting a draft seeds an assistant conversation with your description and a snapshot of the conversation; from there the assistant drafts, validates and creates the cantrip under the normal permission flow. |
 
-**Lexicon settings** (Settings → Chat Lexicon & Cantrip Drafts): the compiler defaults to on — typing the command is the opt-in — and starts on its own endpoint if configured, else the summarization endpoint, else the default endpoint. An endpoint that fails does what its [On Failure](#on-failure) settings say; the compile does not move on to the other two. A compile that fails writes nothing and the request forwards untouched: a call that failed on every attempt adds a note to the reply (`Nothing was written for 'Ironhold'.`), while output that cannot be read as an entry, a safety-scan refusal or the size cap is skipped silently. The entry simply does not exist until a compile succeeds.
+**Lexicon settings** (Settings → Chat Lexicon & Cantrip Drafts): the compiler defaults to on — typing the command is the opt-in — and starts on the endpoint picked for it, else on the [default endpoint](#on-failure), like every other feature with no pick of its own. An endpoint that fails does what its [On Failure](#on-failure) settings say; the compile moves on to no other endpoint by itself. A compile that fails writes nothing and the request forwards untouched, and the reply carries a note saying so (`Nothing was written for 'Ironhold'.`) — whether the call failed on every attempt or answered with text that could not be read as an entry. A safety-scan refusal or the size cap is still skipped without a note. The entry simply does not exist until a compile succeeds.
 
 ![Chat Lexicon settings card](media/gitv-settings-lexicon.png)
+
+*The Chat Lexicon & Cantrip Drafts card in Settings, captured 2026-12-10.*
 
 **Cantrip auto-install** is doubly gated, and both switches default to off: an admin allows it under Admin → Global Caps, and you enable your half in Settings. With both on, `<CANTRIP:...>` drafts, validates, smoke-tests and installs the cantrip inside the request instead of queueing it — a draft that fails validation or the safety scan is refused, and one that fails only its sandbox smoke test is installed **disabled** with the findings recorded. Either way you get a one-line `[OOC: GitV: ...]` note in the reply. These notes are stripped from the history on the next request, and they are the only `[OOC: ...]` blocks GitV removes — your own OOC notes always reach the model.
 
@@ -2431,7 +2442,12 @@ warning just flags where to look first if tool calls come back garbled.
 
 The Assistant's calls follow that endpoint's [On Failure](#on-failure) settings. When every
 attempt fails, the pane's error names each one; when an answer comes from a later attempt, the
-pane says which endpoint or model answered.
+pane says which endpoint or model answered. The summary that folds an older conversation is
+reported the same way — said when a later attempt answered it, and named when it could not run.
+
+Those two are notices, not errors: they sit in the conversation where they happened, and the
+reply that follows one is the reply it announces. An error that ended the turn keeps its place
+in the red line above the conversation.
 
 ### Permission modes
 

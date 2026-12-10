@@ -121,6 +121,7 @@ async def _read_server_logs(ctx: Any, args: dict[str, Any]) -> list[CheckResult]
     joined = "\n".join(raw_lines)
 
     async with async_session() as db:
+        # owner-scope: every user's keys, so each is redacted from the log text; none is returned
         all_keys = (await db.execute(select(Endpoint.api_key))).scalars().all()
     secrets = tuple(k for k in all_keys if k) + tuple(ctx.secrets or ())
 

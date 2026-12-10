@@ -39,11 +39,11 @@ body { font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-se
 <p><strong>About the screenshots</strong></p>
 <p>Screenshots of the main pages were captured on <strong>2026-08-31 against 0.24.0</strong>,
 except the Metrics page, which dates from <strong>2026-11-18 against 0.31.0</strong>, the
-Chat Lexicon settings card, the cantrip auto-install admin toggle and the
-Assistant pane's cantrip drafts list, which date from <strong>2026-11-18 against
-0.32.0</strong>, the Maps stage-editor options, which date from <strong>2026-11-18
-against 0.33.0</strong>, and the lorebook Positions editor, which dates from
-<strong>2026-11-18 against 0.35.0</strong>.
+cantrip auto-install admin toggle and the Assistant pane's cantrip drafts
+list, which date from <strong>2026-11-18 against 0.32.0</strong>, the Chat Lexicon
+settings card, which dates from <strong>2026-12-10 against 0.55.0</strong>, the Maps
+stage-editor options, which date from <strong>2026-11-18 against 0.33.0</strong>, and the
+lorebook Positions editor, which dates from <strong>2026-11-18 against 0.35.0</strong>.
 A few images of individual dialogs and panels still date from <strong>2026-07-08,
 against 0.16.x</strong> — those show the tool working the same way, but the
 surrounding UI may have moved on.</p>
@@ -327,9 +327,10 @@ and what answered:</p>
 <pre><code>[OOC: GitV: model 'claude-sonnet-4' failed on endpoint 'OpenRouter' (HTTP 402: insufficient credits); fell back to default model 'gpt-4o-mini' for the main reply]
 </code></pre>
 <p>The note is added after verification, and GitInTheVan strips its own notes
-out of the history the client sends back, so no model ever reads one. The
-other calls add the same note, naming the call: <code>for the 'No purple prose'
-check</code>, <code>for stage 1 'Plan' of map 'Routed'</code>, <code>for the summary</code>.</p>
+out of the history the client sends back, so no model ever reads one. Every
+call adds the same note, naming the call: <code>for the 'No purple prose'
+check</code>, <code>for stage 1 'Plan' of map 'Routed'</code>, <code>for the summary</code>, <code>for a
+Passenger call (tag 'tool_use')</code>. The same note is not repeated in one reply.</p>
 <p><strong>When every attempt has failed, the failure is the reply.</strong> A chat client
 shows an HTTP error as a generic failure of its own, so GitInTheVan answers
 with an assistant message instead:</p>
@@ -344,13 +345,20 @@ with its stored data, memories and summaries.</p>
 verification judge, map stages and the check of their output, Passenger
 calls, the chat summarizer, a scenario rule's summarizer, the lexicon
 compile, a cantrip draft and the Assistant.</p>
+<p><strong>Which endpoint a call starts on.</strong> Each feature uses the endpoint picked
+for it. With none picked it uses the <strong>default endpoint</strong>, the one the main
+reply goes to — your first enabled endpoint by Priority when you have not
+chosen one. That is true of a map stage, a Passenger call, a scenario rule's
+summary, a lexicon compile and a cantrip draft. Three features run only on
+the endpoint picked for them and never use the default: the verification
+judge, the chat summarizer and the Assistant.</p>
 <p><strong>A step that could not run says so.</strong> A few calls do not stop the reply when
 they fail, and none of them used to leave a trace in it. Each now adds a note
 naming what failed and what happens instead:</p>
 <pre><code>[OOC: GitV: The 'No purple prose' check failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key). The reply was not checked.]
 [OOC: GitV: The summary failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key). The conversation went on without a new summary.]
 </code></pre>
-<p>Four things are as they were:</p>
+<p>Three things are as they were:</p>
 <ul>
 <li>A <strong>verification judge</strong> that cannot run does not block the reply. The
   reply is returned unchecked, the note says so, and the
@@ -360,11 +368,10 @@ naming what failed and what happens instead:</p>
 <li>A <strong>tagged</strong> map stage or Passenger call still tries each endpoint that
   carries its tag, in <strong>Priority</strong> order. The tag is the choice you made for
   that call; each endpoint then follows its own <strong>On failure</strong> settings.</li>
-<li>The <strong>lexicon</strong> compile picks the endpoint it starts on as before: the
-  lexicon pick, else the summarizer's endpoint, else the default. It no
-  longer moves on to the others when that endpoint fails. Link them under
-  <strong>Failover endpoint</strong> if you want it to.</li>
 </ul>
+<p>A <strong>lexicon</strong> compile that fails writes nothing, and the note says so —
+whether the call failed on every attempt or answered with text that could
+not be read as an entry.</p>
 <p>The <strong>Assistant</strong> reports its failures in its own pane, not in a chat: the
 error names every attempt that failed, and when an answer comes from a later
 attempt the pane says so.</p>
@@ -1229,8 +1236,9 @@ Message 5: &quot;Done &lt;VERIFY:reset&gt;&quot;                     -&gt; Persi
 </tr>
 </tbody>
 </table>
-<p><strong>Lexicon settings</strong> (Settings → Chat Lexicon &amp; Cantrip Drafts): the compiler defaults to on — typing the command is the opt-in — and starts on its own endpoint if configured, else the summarization endpoint, else the default endpoint. An endpoint that fails does what its <a href="#on-failure">On Failure</a> settings say; the compile does not move on to the other two. A compile that fails writes nothing and the request forwards untouched: a call that failed on every attempt adds a note to the reply (<code>Nothing was written for 'Ironhold'.</code>), while output that cannot be read as an entry, a safety-scan refusal or the size cap is skipped silently. The entry simply does not exist until a compile succeeds.</p>
+<p><strong>Lexicon settings</strong> (Settings → Chat Lexicon &amp; Cantrip Drafts): the compiler defaults to on — typing the command is the opt-in — and starts on the endpoint picked for it, else on the <a href="#on-failure">default endpoint</a>, like every other feature with no pick of its own. An endpoint that fails does what its <a href="#on-failure">On Failure</a> settings say; the compile moves on to no other endpoint by itself. A compile that fails writes nothing and the request forwards untouched, and the reply carries a note saying so (<code>Nothing was written for 'Ironhold'.</code>) — whether the call failed on every attempt or answered with text that could not be read as an entry. A safety-scan refusal or the size cap is still skipped without a note. The entry simply does not exist until a compile succeeds.</p>
 <p><img alt="Chat Lexicon settings card" src="media/gitv-settings-lexicon.png"></p>
+<p><em>The Chat Lexicon &amp; Cantrip Drafts card in Settings, captured 2026-12-10.</em></p>
 <p><strong>Cantrip auto-install</strong> is doubly gated, and both switches default to off: an admin allows it under Admin → Global Caps, and you enable your half in Settings. With both on, <code>&lt;CANTRIP:...&gt;</code> drafts, validates, smoke-tests and installs the cantrip inside the request instead of queueing it — a draft that fails validation or the safety scan is refused, and one that fails only its sandbox smoke test is installed <strong>disabled</strong> with the findings recorded. Either way you get a one-line <code>[OOC: GitV: ...]</code> note in the reply. These notes are stripped from the history on the next request, and they are the only <code>[OOC: ...]</code> blocks GitV removes — your own OOC notes always reach the model.</p>
 <p><img alt="Cantrip auto-install: the admin half of the gate" src="media/gitv-admin-cantrip-auto-install.png"></p>
 <p><em>The Assistant card on the Admin page's Global Caps tab, with the auto-install switch, captured 2026-11-20.</em></p>
@@ -2139,7 +2147,11 @@ is advisory, not a block — a model can support tools without the tag having be
 warning just flags where to look first if tool calls come back garbled.</p>
 <p>The Assistant's calls follow that endpoint's <a href="#on-failure">On Failure</a> settings. When every
 attempt fails, the pane's error names each one; when an answer comes from a later attempt, the
-pane says which endpoint or model answered.</p>
+pane says which endpoint or model answered. The summary that folds an older conversation is
+reported the same way — said when a later attempt answered it, and named when it could not run.</p>
+<p>Those two are notices, not errors: they sit in the conversation where they happened, and the
+reply that follows one is the reply it announces. An error that ended the turn keeps its place
+in the red line above the conversation.</p>
 <h3 id="permission-modes">Permission modes</h3>
 <p>Tools are grouped by the UI page they act on (Cantrips, Lorebooks, Verification, Settings, and
 so on), and every group and tool has one of four modes on the <strong>Assistant Security</strong> page:</p>

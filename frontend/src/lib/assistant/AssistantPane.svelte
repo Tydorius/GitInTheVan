@@ -215,6 +215,8 @@
               </div>
             {:else if item.kind === 'system_note'}
               <div class="system-note">{item.content}</div>
+            {:else if item.kind === 'notice'}
+              <div class="assistant-note">{item.content}</div>
             {:else if item.kind === 'tool_call'}
               <div class="tool-row">
                 <button class="tool-row-head" onclick={() => toggleItem(item.id)}>

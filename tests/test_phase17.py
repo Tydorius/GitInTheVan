@@ -22,6 +22,7 @@ Passenger and Driver roles.
 """
 import json
 
+import httpx
 import pytest
 
 from app.services.deno_runner import DENO_PATH, validate_cantrip_syntax
@@ -37,6 +38,18 @@ const r = await context.passenger.call({
     instructions: "Generate a one-line NPC description.",
     context: "A fantasy tavern scene.",
     model: "",
+});
+context.character.personality = r === null ? "" : String(r);
+"""
+
+# The same call naming a model, so the endpoint's Default Model is a second
+# attempt rather than the first.
+PASSENGER_NAMED_MODEL_SCRIPT = """
+const r = await context.passenger.call({
+    tag: "tool_use",
+    instructions: "Generate a one-line NPC description.",
+    context: "A fantasy tavern scene.",
+    model: "fancy",
 });
 context.character.personality = r === null ? "" : String(r);
 """
@@ -613,6 +626,36 @@ class TestPassengerPipeline:
             "The tavern door swings open.\n\n[OOC: GitV: A Passenger call (tag 'tool_use') failed: "
             "model 'gpt-4' failed on endpoint 'Tools' (HTTP 500: out of credits). "
             "The script that asked for it got nothing.]"
+        )
+
+    async def test_e2e_a_call_answered_by_a_later_attempt_is_written_into_the_reply(
+        self, admin_client, httpx_mock
+    ):
+        """The script gets its answer from the endpoint's Default Model. The
+        request goes on, and the player is told the first attempt failed, as
+        for every other call."""
+        client, _, api_key = admin_client
+        await _make_endpoint(client, "Driver", "driver.test")
+        await _make_endpoint(client, "Tools", "psg.test", role_tag="tool_use", default_model="tools-default")
+        await _make_cantrip(client, PASSENGER_NAMED_MODEL_SCRIPT)
+
+        def passenger(request: httpx.Request) -> httpx.Response:
+            if json.loads(request.content)["model"] == "fancy":
+                return httpx.Response(500, json={"error": {"message": "overloaded"}})
+            return httpx.Response(200, json=_upstream("A gruff dwarf named Borin."))
+
+        httpx_mock.add_callback(passenger, url="http://psg.test/v1/chat/completions", is_reusable=True)
+        httpx_mock.add_response(url="http://driver.test/v1/chat/completions",
+                                json=_upstream("The tavern door swings open."))
+
+        resp = await client.post("/v1/chat/completions", json=_chat_body("Hello"),
+                                 headers={"Authorization": f"Bearer {api_key}"})
+
+        assert resp.status_code == 200
+        assert resp.json()["choices"][0]["message"]["content"] == (
+            "The tavern door swings open.\n\n[OOC: GitV: model 'fancy' failed on endpoint 'Tools' "
+            "(HTTP 500: overloaded); fell back to default model 'tools-default' "
+            "for a Passenger call (tag 'tool_use')]"
         )
 
     async def test_disabled_returns_null_and_makes_no_call(

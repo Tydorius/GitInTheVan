@@ -607,12 +607,11 @@
   <div class="form-group">
     <label for="lex-ep">Lexicon Endpoint</label>
     <select id="lex-ep" bind:value={lexiconForm.lexicon_endpoint_id}>
-      <option value="">Use summarizer endpoint, then default</option>
+      <option value="">Use the default endpoint</option>
       {#each endpoints as ep}<option value={ep.id}>{ep.name}</option>{/each}
     </select>
     <p style="color: var(--text-dim); font-size: 11px; margin-top: 4px;">
-      Used for the compile call. Falls back to the summarization endpoint (same long-context
-      shape), then the default endpoint, then the first enabled endpoint.
+      Used for the compile call and for cantrip drafts. With none picked, the default endpoint is used.
     </p>
   </div>
   <div class="form-group">
