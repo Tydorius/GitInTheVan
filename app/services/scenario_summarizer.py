@@ -1,6 +1,4 @@
-import json
 import logging
-import time
 from typing import Any
 
 import httpx
@@ -10,8 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import async_session
 from app.models.scenario_rule import ScenarioRule
 from app.services.budget import estimate_tokens
-from app.services.llm_params import apply_to_body, parse_params, resolve
-from app.services.routing import endpoint_parameters, model_parameter_map
+from app.services.llm_params import ParamDef, parse_params, resolve
+from app.services.routing import FailoverEndpoint
 
 logger = logging.getLogger(__name__)
 
@@ -116,110 +114,79 @@ async def _call_summarization_llm(
     user_id: str,
     body_json: dict[str, Any] | None = None,
 ) -> str | None:
-    """Call a navigator LLM to summarize the scenario content."""
-    from app.services.proxy import _build_upstream_url, _do_forward, auth_headers
-    from app.services.upstream import extract_response_text
+    """Call a navigator LLM to summarize the scenario content.
+
+    The call gets what its endpoint allows on failure -- its Default Model,
+    then the endpoint linked as its failover -- and returns None when none of
+    them answered: the scenario then goes out as it was, and `body_json` takes
+    the note that tells the player.
+    """
+    from app.services.debug_metrics import PURPOSE_SUMMARIZER
+    from app.services.upstream import extract_response_text, side_call
 
     async with async_session() as db:
         routing = await resolve_routing_by_rule(rule, user_id, db)
 
     if routing is None:
-        logger.warning("Scenario summarization: no endpoint configured for rule %s", rule.name)
+        logger.warning("Scenario summarization: no endpoint or model configured for rule %s", rule.name)
         return None
-
-    base_url, api_key, provider, model, params, api_base_path, endpoint_id, endpoint_name = routing
-
-    if not model:
-        logger.warning("Scenario summarization: no model configured for rule %s", rule.name)
-        return None
+    chain, named, user_layer = routing
 
     messages = [
         {"role": "system", "content": prompt},
         {"role": "user", "content": content[:32000]},
     ]
+    rule_layer = parse_params(rule.parameters_json, f"scenario rule '{rule.name}'")
 
-    # These two were hard-coded literals until Phase 23. They remain the
-    # defaults; a configured parameter at any layer now overrides them.
-    test_body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": 4096,
-        "temperature": 0.3,
-        "stream": False,
-    }
-    test_body = apply_to_body(test_body, params)
+    def build(candidate: Any, model: str) -> dict[str, Any]:
+        # These two were hard-coded literals until Phase 23. They remain the
+        # defaults; a configured parameter at any layer now overrides them.
+        return {
+            "model": model, "messages": messages,
+            "max_tokens": 4096, "temperature": 0.3, "stream": False,
+        }
 
-    body_bytes = json.dumps(test_body).encode()
-    timeout = httpx.Timeout(60.0, connect=15.0)
+    def params(candidate: Any, model: str) -> dict[str, Any]:
+        return dict(resolve([
+            ("user settings (summarization)", list(user_layer)),
+            (f"endpoint '{candidate.endpoint_name}'", list(candidate.parameters)),
+            (f"model '{model}'", list(candidate.params_for_model(model))),
+            (f"scenario rule '{rule.name}'", rule_layer),
+        ]).values)
 
-    from app.services.debug_metrics import PURPOSE_SUMMARIZER, record_llm_call
+    def unusable(data: dict[str, Any]) -> str | None:
+        return None if extract_response_text(data).strip() else "empty content"
 
-    started = time.monotonic()
-    try:
-        upstream_url = _build_upstream_url(base_url, "/v1/chat/completions", api_base_path)
-        headers = auth_headers(api_key)
-        response_data, status_code = await _do_forward(
-            "POST", upstream_url, headers, body_bytes, timeout,
-            provider=provider,
-            base_url=base_url,
-            api_key=api_key,
-            configured=params,
-        )
-
-        record_llm_call(
-            body_json or {},
-            purpose=PURPOSE_SUMMARIZER,
-            latency_ms=(time.monotonic() - started) * 1000.0,
-            status_code=status_code,
-            response_data=response_data,
-            messages=messages,
-            endpoint_id=endpoint_id,
-            endpoint_name=endpoint_name,
-            provider=provider,
-            model_requested=model,
-        )
-
-        if status_code != 200:
-            logger.warning(
-                "Scenario summarization LLM returned %d: %.200s",
-                status_code, str(response_data)[:200],
-            )
-            return None
-
-        summarized = extract_response_text(response_data)
-        return summarized.strip() if summarized else None
-
-    except Exception as exc:
-        logger.warning("Scenario summarization LLM call failed: %s", exc)
-        record_llm_call(
-            body_json or {},
-            purpose=PURPOSE_SUMMARIZER,
-            latency_ms=(time.monotonic() - started) * 1000.0,
-            status_code=0,
-            response_data=None,
-            messages=messages,
-            endpoint_id=endpoint_id,
-            endpoint_name=endpoint_name,
-            provider=provider,
-            model_requested=model,
-            error=f"{type(exc).__name__}: {exc}"[:500],
+    outcome = await side_call(
+        body_json, chain, named, build, params,
+        purpose=PURPOSE_SUMMARIZER, timeout=httpx.Timeout(60.0, connect=15.0),
+        section=f"the '{rule.name}' scenario summary",
+        consequence="The scenario was sent as it was.",
+        accept=unusable,
+    )
+    if outcome.data is None:
+        logger.warning(
+            "Scenario summarization did not run for rule %s: %s", rule.name, outcome.last_error
         )
         return None
+    return extract_response_text(outcome.data).strip()
 
 
 async def resolve_routing_by_rule(
     rule: ScenarioRule, user_id: str, db: AsyncSession
-) -> tuple[str, str, str, str, dict, str, str, str] | None:
-    """Resolve endpoint/key/provider/model/parameters for a scenario rule.
+) -> tuple[list[FailoverEndpoint], str, list[ParamDef]] | None:
+    """Resolve a scenario rule's endpoints and the model it names.
 
-    Returns (base_url, api_key, provider, model, parameters) or None. The
-    parameter layers are resolved here, while the session is open, because the
-    endpoint and its curated model list are only in scope at this point.
+    Returns (chain, model, user layer) or None. The chain is the endpoint the
+    rule resolves to, then the ones linked to it as failovers; `model` is the
+    rule's own, blank when it names none, and the endpoint's Default Model is
+    then the call's to use. The endpoint's and the model's parameters are
+    resolved by the call for each attempt, because a failover endpoint carries
+    its own; the user's layer is read here, while the session is open.
     """
     from app.models.endpoint import Endpoint
     from app.models.user_settings import UserSettings
-
-    model = rule.model or ""
+    from app.services.routing import _endpoint_to_candidate, with_failover_links
 
     endpoint = None
     if rule.endpoint_id:
@@ -250,8 +217,8 @@ async def resolve_routing_by_rule(
     if endpoint is None:
         return None
 
-    if not model:
-        model = endpoint.default_model or ""
+    if not (rule.model or endpoint.default_model):
+        return None
 
     settings_result = await db.execute(
         select(UserSettings).where(UserSettings.user_id == user_id)
@@ -261,21 +228,5 @@ async def resolve_routing_by_rule(
         parse_params(us.summarization_parameters_json, "user settings (summarization)")
         if us else []
     )
-
-    params = resolve([
-        ("user settings (summarization)", user_layer),
-        (f"endpoint '{endpoint.name}'", endpoint_parameters(endpoint)),
-        (f"model '{model}'", model_parameter_map(endpoint).get(model, [])),
-        (f"scenario rule '{rule.name}'", parse_params(rule.parameters_json, "scenario rule")),
-    ]).values
-
-    return (
-        endpoint.base_url,
-        endpoint.api_key,
-        endpoint.provider or "",
-        model,
-        dict(params),
-        endpoint.api_base_path or "",
-        endpoint.id,
-        endpoint.name,
-    )
+    linked = await with_failover_links(db, [endpoint], user_id)
+    return [_endpoint_to_candidate(ep) for ep in linked], rule.model or "", user_layer

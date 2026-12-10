@@ -224,8 +224,8 @@ async def check_response(
     endpoint routes through LiteLLM exactly as the driver does. Each rule
     makes the attempts its judge endpoint allows on failure -- its Default
     Model, then the endpoint linked as its failover -- the same ones the
-    main reply makes; only when they are exhausted is the judgment marked
-    errored.
+    main reply makes. Only when they are exhausted is the judgment marked
+    errored, and then the reply carries a note saying the check did not run.
 
     A non-200 has always meant "no violation, continue" -- an unreachable judge
     must not block the user's response. That is preserved, but the judgment is
@@ -349,7 +349,7 @@ async def check_response(
 
         from app.services.debug_metrics import error_message
         from app.services.routing import attempts_for
-        from app.services.upstream import _fallback_notice, _note_detail, _note_fallback
+        from app.services.upstream import _fallback_notice, _note_detail, _note_failed_call, _note_fallback
 
         # The judge model on the configured endpoint, then what that endpoint
         # allows on failure -- its Default Model, the endpoint it links to --
@@ -474,6 +474,10 @@ async def check_response(
             break
 
         if not judged:
+            # The reply goes on unchecked; the player is told it was.
+            _note_failed_call(
+                body_json, f"The '{rule.name}' check", failed, "The reply was not checked."
+            )
             judgments.append(
                 VerificationJudgment(
                     violation=False,

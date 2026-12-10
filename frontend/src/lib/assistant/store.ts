@@ -493,7 +493,9 @@ export function handleEvent(name: string, data: any): void {
 
     case 'error': {
       lastError.set(data?.message || data?.code || 'Assistant error')
-      busy.set(false)
+      // A non-terminal error -- a failed compaction, an answer that came from
+      // a later attempt -- does not end the turn. The stream's own end does.
+      if (data?.terminal !== false) busy.set(false)
       break
     }
 
@@ -572,6 +574,8 @@ export async function sendMessage(text: string): Promise<void> {
   }
 
   active.set({ ...conv, items: [...conv.items, { kind: 'user', id: `local-${Date.now()}`, content }] })
+  // A new message starts clean: what the last turn reported has been read.
+  lastError.set('')
   busy.set(true)
   controller = new AbortController()
   try {

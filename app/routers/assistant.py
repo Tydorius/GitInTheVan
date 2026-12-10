@@ -547,19 +547,20 @@ async def _summarize_for_fork(user_id: str, conversation_id: str) -> str:
     error: the fork is a convenience and must not depend on the upstream.
     """
     from app.services.assistant import compaction
-    from app.services.assistant.llm import resolve_assistant_candidate
+    from app.services.assistant.llm import resolve_assistant_route
 
     source = await store.get(user_id, conversation_id)
     if source is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    resolved = await resolve_assistant_candidate(user_id)
-    if resolved is None:
+    route = await resolve_assistant_route(user_id)
+    if route is None:
         return ""
-    candidate, model, user_layer = resolved
     data = store.to_dict(source)
     prior = str((data.get("compaction") or {}).get("summary") or "")
     try:
-        summary = await compaction.summarize(candidate, model, user_layer, data.get("messages") or [], prior)
+        summary = await compaction.summarize(
+            route.chain, route.named, route.user_layer, data.get("messages") or [], prior
+        )
     except Exception:  # noqa: BLE001 - a fork must never fail on the upstream
         logger.exception("assistant fork summary failed")
         return ""

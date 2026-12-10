@@ -327,7 +327,9 @@ and what answered:</p>
 <pre><code>[OOC: GitV: model 'claude-sonnet-4' failed on endpoint 'OpenRouter' (HTTP 402: insufficient credits); fell back to default model 'gpt-4o-mini' for the main reply]
 </code></pre>
 <p>The note is added after verification, and GitInTheVan strips its own notes
-out of the history the client sends back, so no model ever reads one.</p>
+out of the history the client sends back, so no model ever reads one. The
+other calls add the same note, naming the call: <code>for the 'No purple prose'
+check</code>, <code>for stage 1 'Plan' of map 'Routed'</code>, <code>for the summary</code>.</p>
 <p><strong>When every attempt has failed, the failure is the reply.</strong> A chat client
 shows an HTTP error as a generic failure of its own, so GitInTheVan answers
 with an assistant message instead:</p>
@@ -337,23 +339,35 @@ with an assistant message instead:</p>
 that message as the bot's reply. If you type on instead of swiping,
 GitInTheVan takes it back out of the next request, and the chat carries on
 with its stored data, memories and summaries.</p>
-<p>The setting applies to the calls that produce the chat's reply: the main
-reply (including the rounds of a model using tools), the verification retry,
-the verification judge, map stages and Passenger calls. Four things are as
-they were:</p>
+<p>The setting applies to every call GitInTheVan makes: the main reply
+(including the rounds of a model using tools), the verification retry, the
+verification judge, map stages and the check of their output, Passenger
+calls, the chat summarizer, a scenario rule's summarizer, the lexicon
+compile, a cantrip draft and the Assistant.</p>
+<p><strong>A step that could not run says so.</strong> A few calls do not stop the reply when
+they fail, and none of them used to leave a trace in it. Each now adds a note
+naming what failed and what happens instead:</p>
+<pre><code>[OOC: GitV: The 'No purple prose' check failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key). The reply was not checked.]
+[OOC: GitV: The summary failed: model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 401: invalid api key). The conversation went on without a new summary.]
+</code></pre>
+<p>Four things are as they were:</p>
 <ul>
-<li>The <strong>chat summarizer</strong>, the <strong>scenario summarizer</strong>, the <strong>lexicon</strong>
-  compile and the <strong>Assistant</strong> make one attempt on the endpoint each is set
-  to use. An endpoint's <strong>On failure</strong> settings do not apply to those calls.</li>
 <li>A <strong>verification judge</strong> that cannot run does not block the reply. The
-  reply is returned unchecked, and the <a href="#verification">Verification</a> log
-  marks the rule as not having run.</li>
+  reply is returned unchecked, the note says so, and the
+  <a href="#verification">Verification</a> log marks the rule as not having run.</li>
 <li>A <strong>Passenger</strong> call that fails resolves to <code>null</code>. The script that asked
-  for it gets nothing, and the request goes on.</li>
+  for it gets nothing, the request goes on, and the note says so.</li>
 <li>A <strong>tagged</strong> map stage or Passenger call still tries each endpoint that
   carries its tag, in <strong>Priority</strong> order. The tag is the choice you made for
   that call; each endpoint then follows its own <strong>On failure</strong> settings.</li>
+<li>The <strong>lexicon</strong> compile picks the endpoint it starts on as before: the
+  lexicon pick, else the summarizer's endpoint, else the default. It no
+  longer moves on to the others when that endpoint fails. Link them under
+  <strong>Failover endpoint</strong> if you want it to.</li>
 </ul>
+<p>The <strong>Assistant</strong> reports its failures in its own pane, not in a chat: the
+error names every attempt that failed, and when an answer comes from a later
+attempt the pane says so.</p>
 <p><strong>Role Tag</strong> and <strong>Priority</strong> are for being picked: a stage, a Passenger call
 or a verification rule asks for endpoints by role, and <strong>Priority</strong> orders
 the ones that answer. Sharing a tag does not make one endpoint another's
@@ -807,8 +821,10 @@ function); purely synchronous scripts are unaffected.</p>
 <li><strong>Every failure resolves to <code>null</code></strong> — Passenger off, no matching endpoint,
   all endpoints failing, over the per-request cap, oversized payloads, a
   timeout, or empty model output. The request always forwards; nothing is
-  injected or stripped when a call fails. Check <code>context.passenger.enabled</code>
-  before calling if you want your own fallback text.</li>
+  injected or stripped when a call fails. When every attempt of a call has
+  failed, the reply carries a note saying so. Check
+  <code>context.passenger.enabled</code> before calling if you want your own fallback
+  text.</li>
 <li><strong>One budget per request</strong>, shared by every cantrip at every position
   (including each map stage). The cap is the lower of the admin's
   <em>Max Passenger Calls Per Request</em> (Admin → Global Caps, default 3) and
@@ -1213,7 +1229,7 @@ Message 5: &quot;Done &lt;VERIFY:reset&gt;&quot;                     -&gt; Persi
 </tr>
 </tbody>
 </table>
-<p><strong>Lexicon settings</strong> (Settings → Chat Lexicon &amp; Cantrip Drafts): the compiler defaults to on — typing the command is the opt-in — and uses its own endpoint if configured, else the summarization endpoint, else the default endpoint. A compile that fails (unreachable endpoint, unparseable output, safety-scan refusal, size cap) is skipped silently: the entry simply does not exist yet, and the request forwards untouched.</p>
+<p><strong>Lexicon settings</strong> (Settings → Chat Lexicon &amp; Cantrip Drafts): the compiler defaults to on — typing the command is the opt-in — and starts on its own endpoint if configured, else the summarization endpoint, else the default endpoint. An endpoint that fails does what its <a href="#on-failure">On Failure</a> settings say; the compile does not move on to the other two. A compile that fails writes nothing and the request forwards untouched: a call that failed on every attempt adds a note to the reply (<code>Nothing was written for 'Ironhold'.</code>), while output that cannot be read as an entry, a safety-scan refusal or the size cap is skipped silently. The entry simply does not exist until a compile succeeds.</p>
 <p><img alt="Chat Lexicon settings card" src="media/gitv-settings-lexicon.png"></p>
 <p><strong>Cantrip auto-install</strong> is doubly gated, and both switches default to off: an admin allows it under Admin → Global Caps, and you enable your half in Settings. With both on, <code>&lt;CANTRIP:...&gt;</code> drafts, validates, smoke-tests and installs the cantrip inside the request instead of queueing it — a draft that fails validation or the safety scan is refused, and one that fails only its sandbox smoke test is installed <strong>disabled</strong> with the findings recorded. Either way you get a one-line <code>[OOC: GitV: ...]</code> note in the reply. These notes are stripped from the history on the next request, and they are the only <code>[OOC: ...]</code> blocks GitV removes — your own OOC notes always reach the model.</p>
 <p><img alt="Cantrip auto-install: the admin half of the gate" src="media/gitv-admin-cantrip-auto-install.png"></p>
@@ -1305,7 +1321,10 @@ process. The response was returned unchecked.</p>
 </blockquote>
 <p>The same sentence appears in three places: the run's Verification stage in
 Debug, the reason column on the <strong>Logs</strong> tab, and an amber banner on the
-<strong>Test</strong> tab. A rule that did not run never shows as approved.</p>
+<strong>Test</strong> tab. A rule that did not run never shows as approved. The reply
+carries a note as well: <code>[OOC: GitV: The 'No Purple Prose' check failed:
+model 'gpt-4o' failed on endpoint 'OpenAI' (HTTP 404: not found). The reply
+was not checked.]</code></p>
 <p>If you see this, check that the endpoint on <strong>Verification -&gt; Settings</strong> (or the
 rule's own override) is reachable, and that its <strong>Provider</strong> setting matches the
 API it actually speaks. A <strong>Regex Pre-Check</strong> is not held up by any of this: it
@@ -1817,7 +1836,7 @@ editable at runtime from the Storage page.</p>
 <li><strong>Summarization Prompt</strong>: System prompt for the summarization LLM</li>
 </ul>
 <p>When summarization triggers, older dialogue is removed from the request and replaced with a single <code>[CONVERSATION SUMMARY]</code> system block. The most recent messages are always forwarded verbatim. Summaries are cached per conversation — rerolls and forks reuse the cached summary without re-calling the LLM.</p>
-<p>Compaction is incremental: when the history covered by the existing summary has not changed, the summarizer is sent only the newly aged messages plus that summary, instead of the whole history again. If earlier history has diverged (an edited or trimmed turn), the summary is rebuilt in full. A summarizer call that fails keeps the previous summary and leaves the stored one untouched, so the next turn retries rather than trusting a half-built summary. When an incremental pass fails, only the messages the existing summary already covers are folded under it; the newer messages that pass was meant to summarize stay in the prompt word for word instead of being hidden under a summary that never saw them.</p>
+<p>Compaction is incremental: when the history covered by the existing summary has not changed, the summarizer is sent only the newly aged messages plus that summary, instead of the whole history again. If earlier history has diverged (an edited or trimmed turn), the summary is rebuilt in full. A summarizer call that fails keeps the previous summary and leaves the stored one untouched, so the next turn retries rather than trusting a half-built summary, and the reply carries a note saying the summary did not run. The summarizer's endpoint follows its own <a href="#on-failure">On Failure</a> settings. When an incremental pass fails, only the messages the existing summary already covers are folded under it; the newer messages that pass was meant to summarize stay in the prompt word for word instead of being hidden under a summary that never saw them.</p>
 <p><a id="conversation-matching"></a></p>
 <h3 id="conversation-matching-request-strip-rules">Conversation Matching (Request Strip Rules)</h3>
 <p>Some platforms append per-request notes to the text of your messages. JanitorAI's
@@ -2118,6 +2137,9 @@ the picker. Native tool calling depends on the model actually supporting it; if 
 endpoint is not tagged <code>tool_use</code>, the pane shows a one-line warning on a new conversation. This
 is advisory, not a block — a model can support tools without the tag having been set, and the
 warning just flags where to look first if tool calls come back garbled.</p>
+<p>The Assistant's calls follow that endpoint's <a href="#on-failure">On Failure</a> settings. When every
+attempt fails, the pane's error names each one; when an answer comes from a later attempt, the
+pane says which endpoint or model answered.</p>
 <h3 id="permission-modes">Permission modes</h3>
 <p>Tools are grouped by the UI page they act on (Cantrips, Lorebooks, Verification, Settings, and
 so on), and every group and tool has one of four modes on the <strong>Assistant Security</strong> page:</p>

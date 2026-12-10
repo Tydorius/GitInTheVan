@@ -14,8 +14,8 @@ from app.database import async_session
 from app.models.endpoint import Endpoint
 from app.models.map import Map, MapStage
 from app.services.budget import estimate_tokens
-from app.services.llm_params import apply_to_body, parse_params, resolve
-from app.services.routing import endpoint_parameters, model_parameter_map, requested_model
+from app.services.llm_params import ParamDef, apply_to_body, parse_params, resolve
+from app.services.routing import FailoverEndpoint, _endpoint_to_candidate, requested_model
 
 logger = logging.getLogger(__name__)
 
@@ -169,28 +169,42 @@ def evaluate_stage_condition(condition_json: str, chat_data: dict) -> tuple[bool
     return (not equal), f"{path}={actual!r} != {expected!r}: {'running' if not equal else 'skipping'}"
 
 
-async def stage_parameters(
-    db, stage: MapStage, endpoint: Endpoint | None, model: str, user_id: str
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """Resolve a map stage's generation parameters.
+async def stage_parameter_layers(
+    db, stage: MapStage, user_id: str
+) -> tuple[list[tuple[str, list[ParamDef]]], list[tuple[str, list[ParamDef]]]]:
+    """The layers of a map stage's generation parameters that no endpoint or
+    model decides: the user's, and the stage's own.
 
-    A stage is the closest scope to the message that can name a model, so its
-    own layer wins over the endpoint's and the model's. Returns the values plus
-    the layer each came from, which the Debug timeline renders."""
+    Returns (user_layer, stage_layer). The endpoint's and the model's layers
+    are resolved for each attempt by `stage_parameter_values`, because an
+    endpoint tried later carries its own parameters.
+    """
     from app.models.user_settings import UserSettings
 
     us_result = await db.execute(select(UserSettings).where(UserSettings.user_id == user_id))
     us = us_result.scalar_one_or_none()
-
-    layers = [
-        ("user settings", parse_params(us.parameters_json, "user settings") if us else []),
-    ]
-    if endpoint is not None:
-        layers.append((f"endpoint '{endpoint.name}'", endpoint_parameters(endpoint)))
-        layers.append((f"model '{model}'", model_parameter_map(endpoint).get(model, [])))
-    layers.append(
-        (f"map stage '{stage.name}'", parse_params(stage.parameters_json, "map stage"))
+    return (
+        [("user settings", parse_params(us.parameters_json, "user settings") if us else [])],
+        [(f"map stage '{stage.name}'", parse_params(stage.parameters_json, "map stage"))],
     )
+
+
+def stage_parameter_values(
+    user_layer: list[tuple[str, list[ParamDef]]],
+    stage_layer: list[tuple[str, list[ParamDef]]],
+    candidate: FailoverEndpoint | None,
+    model: str,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """A map stage's generation parameters for one endpoint and one model.
+
+    A stage is the closest scope to the message that can name a model, so its
+    own layer wins over the endpoint's and the model's. Returns the values plus
+    the layer each came from, which the Debug timeline renders."""
+    layers: list[tuple[str, list[ParamDef]]] = [*user_layer]
+    if candidate is not None:
+        layers.append((f"endpoint '{candidate.endpoint_name}'", list(candidate.parameters)))
+        layers.append((f"model '{model}'", list(candidate.params_for_model(model))))
+    layers.extend(stage_layer)
     resolved = resolve(layers)
     return dict(resolved.values), dict(resolved.sources)
 
@@ -546,35 +560,27 @@ async def _build_stage_verification_body(
     return messages
 
 
-async def _stage_verification_parameters(
-    db, stage: MapStage, endpoint: Endpoint | None, model: str, user_id: str
-) -> dict[str, Any]:
-    """Resolve a map stage's verification parameters.
+async def _stage_verification_chain(
+    db, stage: MapStage, endpoint: Endpoint | None, user_id: str
+) -> tuple[list[FailoverEndpoint], list[ParamDef]]:
+    """A map stage's judge: the endpoint it resolved to, then the ones linked to
+    it as failovers, and the user's verification layer.
 
-    Separate from `stage_parameters` because a stage names two models -- one to
-    generate with and one to check with -- and each carries its own layer.
+    Both are read while the session is open. The endpoint and model layers
+    are resolved per attempt by the call itself, because a failover endpoint
+    carries its own.
     """
+    from app.services.routing import _endpoint_to_candidate, with_failover_links
+
+    if endpoint is None:
+        return [], []
     from app.models.user_settings import UserSettings
 
     us_result = await db.execute(select(UserSettings).where(UserSettings.user_id == user_id))
     us = us_result.scalar_one_or_none()
-
-    layers = [
-        (
-            "user settings (verification)",
-            parse_params(us.verification_parameters_json, "user settings") if us else [],
-        ),
-    ]
-    if endpoint is not None:
-        layers.append((f"endpoint '{endpoint.name}'", endpoint_parameters(endpoint)))
-        layers.append((f"model '{model}'", model_parameter_map(endpoint).get(model, [])))
-    layers.append(
-        (
-            f"map stage '{stage.name}' verification",
-            parse_params(stage.verification_parameters_json, "map stage verification"),
-        )
-    )
-    return dict(resolve(layers).values)
+    user_layer = parse_params(us.verification_parameters_json, "user settings") if us else []
+    linked = await with_failover_links(db, [endpoint], user_id)
+    return [_endpoint_to_candidate(ep) for ep in linked], user_layer
 
 
 def _stage_verification_error_note(stage_name: str, detail: str) -> str:
@@ -604,75 +610,66 @@ async def _verify_stage(
     """
     async with async_session() as db:
         v_endpoint, v_model = await _resolve_verification_endpoint(db, stage, user_id)
-        v_params = await _stage_verification_parameters(db, stage, v_endpoint, v_model, user_id)
+        chain, user_layer = await _stage_verification_chain(db, stage, v_endpoint, user_id)
 
-    if not v_endpoint:
+    if not chain:
         logger.warning("Map stage '%s': verification enabled but no endpoint", stage.name)
         return True, _stage_verification_error_note(stage.name, "no configured endpoint"), True
 
-    from app.services.debug_metrics import PURPOSE_VERIFICATION, record_llm_call
+    from app.services.debug_metrics import PURPOSE_VERIFICATION
     from app.services.metrics import set_metrics_retry
-    from app.services.proxy import _build_upstream_url, _do_forward, auth_headers
-
-    headers = auth_headers(v_endpoint.api_key)
-    url = _build_upstream_url(
-        v_endpoint.base_url, "/v1/chat/completions", v_endpoint.api_base_path or ""
-    )
+    from app.services.upstream import side_call
 
     max_retries = stage.verification_max_retries
     from app.services.admin import get_caps
     caps = await get_caps()
     max_retries = min(max_retries, caps["max_verification_retries"])
 
-    timeout = httpx.Timeout(120, connect=15.0)
+    stage_layer = parse_params(stage.verification_parameters_json, "map stage verification")
+
+    def params(candidate: FailoverEndpoint, model: str) -> dict[str, Any]:
+        return dict(resolve([
+            ("user settings (verification)", list(user_layer)),
+            (f"endpoint '{candidate.endpoint_name}'", list(candidate.parameters)),
+            (f"model '{model}'", list(candidate.params_for_model(model))),
+            (f"map stage '{stage.name}' verification", stage_layer),
+        ]).values)
+
     current_content = content
 
     for attempt in range(max_retries + 1):
         # A re-judge inside the stage's own retry cycle is flagged, matching
         # the main verification loop's treatment of retries.
         set_metrics_retry(body_json or {}, attempt > 0)
-        messages = await _build_stage_verification_body(current_content, stage)
-        # Defaults, not fixed values: a configured parameter at any layer wins.
-        body = {
-            "model": v_model or "gpt-4",
-            "messages": messages,
-            "max_tokens": 200,
-            "temperature": 0.1,
-            "stream": False,
-        }
-        body = apply_to_body(body, v_params)
-        body_bytes = json.dumps(body).encode()
-        verify_started = time.monotonic()
         try:
-            data, status_code = await _do_forward(
-                "POST", url, headers, body_bytes, timeout,
-                provider=v_endpoint.provider or "",
-                base_url=v_endpoint.base_url,
-                api_key=v_endpoint.api_key,
-                configured=v_params,
+            messages = await _build_stage_verification_body(current_content, stage)
+
+            def build(candidate: FailoverEndpoint, model: str) -> dict[str, Any]:
+                # Defaults, not fixed values: a configured parameter at any layer wins.
+                return {
+                    "model": model, "messages": messages,
+                    "max_tokens": 200, "temperature": 0.1, "stream": False,
+                }
+
+            # The judge's call gets what its endpoint allows on failure, the
+            # attempts the main reply gets, and the player is told when the
+            # check could not run at all.
+            outcome = await side_call(
+                body_json, chain, v_model, build, params,
+                purpose=PURPOSE_VERIFICATION, timeout=httpx.Timeout(120, connect=15.0),
+                section=f"the check of stage '{stage.name}'",
+                consequence="The stage's output was kept unchecked.",
             )
-            record_llm_call(
-                body_json or {},
-                purpose=PURPOSE_VERIFICATION,
-                latency_ms=(time.monotonic() - verify_started) * 1000.0,
-                status_code=status_code,
-                response_data=data,
-                messages=messages,
-                endpoint_id=v_endpoint.id,
-                endpoint_name=v_endpoint.name,
-                provider=v_endpoint.provider or "",
-                model_requested=v_model or "gpt-4",
-                failover_attempt=0,
-            )
-            if status_code != 200:
+            if outcome.data is None:
                 logger.warning(
-                    "Map stage '%s' verification: endpoint returned %d",
-                    stage.name, status_code,
+                    "Map stage '%s' verification: the judge could not run (%s)",
+                    stage.name, outcome.last_error,
                 )
-                return True, _stage_verification_error_note(stage.name, f"a {status_code} error"), True
+                detail = f"a {outcome.last_status} error" if outcome.last_status else "an exception"
+                return True, _stage_verification_error_note(stage.name, detail), True
 
             from app.services.upstream import extract_response_text
-            llm_content = extract_response_text(data)
+            llm_content = extract_response_text(outcome.data)
 
             violation = False
             reason = ""
@@ -706,22 +703,8 @@ async def _verify_stage(
                     return False, reason, False
                 current_content = new_content
 
-        except Exception as exc:
+        except Exception:
             logger.exception("Map stage '%s' verification failed", stage.name)
-            record_llm_call(
-                body_json or {},
-                purpose=PURPOSE_VERIFICATION,
-                latency_ms=(time.monotonic() - verify_started) * 1000.0,
-                status_code=0,
-                response_data=None,
-                messages=messages,
-                endpoint_id=v_endpoint.id,
-                endpoint_name=v_endpoint.name,
-                provider=v_endpoint.provider or "",
-                model_requested=v_model or "gpt-4",
-                failover_attempt=0,
-                error=f"{type(exc).__name__}: {exc}"[:500],
-            )
             return True, _stage_verification_error_note(stage.name, "an exception"), True
 
     return True, "", False
@@ -779,16 +762,17 @@ async def _forward_stage_llm(
     model: str,
     timeout: httpx.Timeout,
     stage_index: int | None = None,
-    configured: dict[str, Any] | None = None,
+    user_layer: list[tuple[str, list[ParamDef]]] | None = None,
+    stage_layer: list[tuple[str, list[ParamDef]]] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Forward a request to the stage's LLM endpoint(s) with failover.
 
     Every attempt the stage's endpoints allow, in order (`attempts_for`): the
     stage's model, else the request's, else the endpoint's Default Model; the
     Default Model again when the endpoint asks for it; then the endpoint
-    linked as its failover. The stage's parameters were resolved once, for
-    the endpoint the stage landed on, and are applied as they are to each
-    attempt.
+    linked as its failover. Each attempt is sent that endpoint's and that
+    model's parameters; the user's and the stage's layers are the same for all
+    of them (`stage_parameter_layers`).
 
     A reply that arrived after a failure carries a notice. When nothing is
     left to try, the failure is left on the body for the proxy to turn into
@@ -803,7 +787,6 @@ async def _forward_stage_llm(
 
     forward_body = {k: v for k, v in body_json.items() if not k.startswith("_gitv_")}
     forward_body["stream"] = False
-    forward_body = apply_to_body(forward_body, configured or {})
 
     named = model or requested_model(body_json)
     attempts = attempts_for([_endpoint_to_candidate(ep) for ep in endpoints], named)
@@ -814,6 +797,8 @@ async def _forward_stage_llm(
     for idx, attempt in enumerate(attempts):
         candidate = attempt.candidate
         trial_body = dict(forward_body)
+        configured, _ = stage_parameter_values(user_layer or [], stage_layer or [], candidate, attempt.model)
+        trial_body = apply_to_body(trial_body, configured)
         # Nobody named a model when this is blank -- not the stage, the request
         # or the endpoint handing over -- so the body's model, which is the
         # routing endpoint's Default Model, is not this endpoint's to send.
@@ -1219,12 +1204,15 @@ async def run_map_pipeline(
 
         async with async_session() as db:
             endpoints, model = await _resolve_stage_endpoint(db, stage, user_id, body_json=body_json)
-            # Resolved per stage against the endpoint this stage actually
-            # landed on, which tag-based resolution may make different from the
-            # previous stage's.
-            stage_params, stage_param_sources = await stage_parameters(
-                db, stage, endpoints[0] if endpoints else None,
-                stage_sent_model(model, body_json, endpoints), user_id,
+            user_layer, stage_layer = await stage_parameter_layers(db, stage, user_id)
+            # For the Debug timeline: resolved for the endpoint this stage
+            # landed on, which tag-based resolution may make different from
+            # the previous stage's. The forward resolves them again for each
+            # attempt it makes.
+            stage_params, stage_param_sources = stage_parameter_values(
+                user_layer, stage_layer,
+                _endpoint_to_candidate(endpoints[0]) if endpoints else None,
+                stage_sent_model(model, body_json, endpoints),
             )
 
         # Read-only request facts for this stage's cantrips (Maps QoL item 5):
@@ -1481,12 +1469,13 @@ async def run_map_pipeline(
                 stage_body = {**body_json, "messages": loop_body_dict["messages"]}
                 result = await _forward_stage_llm(
                     stage_body, endpoints, model, timeout,
-                    stage_index=stage_idx, configured=stage_params,
+                    stage_index=stage_idx, user_layer=user_layer, stage_layer=stage_layer,
                 )
-                # A tool round forwards a copy; a failure has to reach the
-                # body the proxy reads to become the reply.
-                if stage_body.get("_gitv_upstream_failure"):
-                    body_json["_gitv_upstream_failure"] = stage_body["_gitv_upstream_failure"]
+                # A tool round forwards a copy; a failure, and a note queued
+                # on that copy, have to reach the body the proxy reads.
+                for key in ("_gitv_upstream_failure", "_gitv_pending_notices"):
+                    if stage_body.get(key):
+                        body_json[key] = stage_body[key]
                 return result
 
             loop_result = await _run_driver_callable_loop(
@@ -1500,14 +1489,14 @@ async def run_map_pipeline(
             else:
                 response_data, status_code = await _forward_stage_llm(
                     body_json, endpoints, model, timeout, stage_index=stage_idx,
-                    configured=stage_params,
+                    user_layer=user_layer, stage_layer=stage_layer,
                 )
             body_json.pop("_gitv_driver_callable", None)
             body_json.pop("_gitv_driver_callable_turns", None)
         else:
             response_data, status_code = await _forward_stage_llm(
                 body_json, endpoints, model, timeout, stage_index=stage_idx,
-                configured=stage_params,
+                user_layer=user_layer, stage_layer=stage_layer,
             )
 
         if status_code != 200:
@@ -1549,7 +1538,7 @@ async def run_map_pipeline(
                 })
                 retry_data, retry_status = await _forward_stage_llm(
                     retry_body, endpoints, model, timeout, stage_index=stage_idx,
-                    configured=stage_params,
+                    user_layer=user_layer, stage_layer=stage_layer,
                 )
                 if retry_status != 200:
                     logger.warning(

@@ -105,8 +105,11 @@ def attempts_for(chain: list[FailoverEndpoint], named: str = "") -> list[Attempt
     and it is not the model just tried -- `retry_with_default_model`, the
     endpoint's own "on failure" setting. The endpoint linked as its failover
     comes next. `chain` is in link order with each endpoint once, as
-    `_build_failover_chain` leaves it. Not every call walks this list: the
-    summarizers, the lexicon compile and the Assistant make one attempt each.
+    `_build_failover_chain` leaves it. Every call walks this list: the main
+    reply, the verification retry and the tool rounds through
+    `forward_llm_chain`; the summarizers, a lexicon compile, a map stage's
+    check and the Assistant through `side_call`; the judge, a map stage's
+    generation and a Passenger call through walks of their own.
     """
     attempts: list[Attempt] = []
     for idx, candidate in enumerate(chain):

@@ -118,6 +118,12 @@ line, runs the tests and always puts the file back. Both modules are
 stdlib-only and run on Python 3.10, and `tests/test_remote_helpers.py` holds
 them to that and to every comparison they make.
 
+A mutation tests only the tests it runs. Give it the test aimed at the line,
+and when one survives check that selection first: `ERRORED … deselected`
+means the `-k` matched nothing, and a test can pass because it never runs the
+line broken (Passenger has its own walk, not the shared `side_call`). What is
+left after that is a missing test.
+
 ### The live playtest
 
 `live_playtest.py` is the standing live check, and a check driven by hand

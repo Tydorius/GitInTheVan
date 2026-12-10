@@ -190,7 +190,7 @@ def _fold_transcript(messages: list[dict[str, Any]]) -> str:
 
 
 async def summarize(
-    candidate: Any,
+    chain: list[Any],
     model: str,
     user_layer: list[Any],
     messages_to_fold: list[dict[str, Any]],
@@ -200,8 +200,9 @@ async def summarize(
 ) -> str | None:
     """Fold old messages into a rolling summary. None means it did not work.
 
-    One upstream call, no tools. The caller counts its usage and, when this
-    returns None, must tell the user the context was only elided.
+    One call, no tools, with the endpoint's On failure attempts. The caller
+    counts its usage and, when this returns None, must tell the user the
+    context was only elided.
     """
     from app.services.assistant.llm import call_chat
 
@@ -223,8 +224,8 @@ async def summarize(
     ]
 
     try:
-        data, status, _ = await call_chat(
-            candidate,
+        data, status, _, _ = await call_chat(
+            chain,
             model,
             messages,
             tools=None,

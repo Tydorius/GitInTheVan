@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
-import time
 from typing import Any
 
 import httpx
@@ -16,7 +14,7 @@ from app.models.endpoint import Endpoint
 from app.models.memory_rule import MemoryRule
 from app.models.user_settings import UserSettings
 from app.services.budget import estimate_messages_tokens
-from app.services.llm_params import apply_to_body, parse_params, resolve
+from app.services.llm_params import parse_params, resolve
 
 logger = logging.getLogger(__name__)
 
@@ -185,19 +183,27 @@ async def summarize_messages(
     timeout: int = 120,
     configured: dict[str, Any] | None = None,
     body_json: dict[str, Any] | None = None,
+    user_id: str | None = None,
 ) -> str:
     """Summarize `messages` on the summarization endpoint.
 
     Goes through `proxy._do_forward`, so a summarizer on a provider endpoint
-    routes through LiteLLM exactly as the driver does.
+    routes through LiteLLM exactly as the driver does, and the call gets what
+    the endpoint allows on failure: its Default Model, then the endpoint
+    linked as its failover. With `user_id` those links are read; without it
+    the call stays on this endpoint. `configured` is the layer the caller
+    owns, the user's summarization parameters; the endpoint's and the model's
+    are resolved for each attempt.
 
     Every failure returns `existing_summary` and lets the request through
     unsummarized -- summarization must never block a reply. `body_json` carries
-    the debug trace so that degradation is recorded rather than silent.
+    the debug trace so that degradation is recorded rather than silent, and
+    takes the note that tells the player.
     """
     from app.services.debug import debug_capture
-    from app.services.debug_metrics import PURPOSE_SUMMARIZER, record_llm_call
-    from app.services.proxy import _build_upstream_url, _do_forward, auth_headers
+    from app.services.debug_metrics import PURPOSE_SUMMARIZER
+    from app.services.routing import _endpoint_to_candidate, with_failover_links
+    from app.services.upstream import extract_response_text, side_call
 
     def _degraded(detail: str) -> str:
         logger.warning("Summarization did not run: %s", detail)
@@ -225,75 +231,49 @@ async def summarize_messages(
     else:
         user_content = f"Conversation excerpt to summarize:\n{transcript}"
 
-    url = _build_upstream_url(
-        endpoint.base_url, "/v1/chat/completions", endpoint.api_base_path or ""
+    if user_id is None:
+        chain = [_endpoint_to_candidate(endpoint)]
+    else:
+        async with async_session() as db:
+            linked = await with_failover_links(db, [endpoint], user_id)
+            chain = [_endpoint_to_candidate(ep) for ep in linked]
+
+    def build(candidate: Any, call_model: str) -> dict[str, Any]:
+        # `temperature` is a default here, not a fixed value -- a configured
+        # parameter at any layer overrides it.
+        return {
+            "model": call_model,
+            "messages": [
+                {"role": "system", "content": prompt or DEFAULT_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.2,
+            "stream": False,
+        }
+
+    def params(candidate: Any, call_model: str) -> dict[str, Any]:
+        return {
+            **(configured or {}),
+            **dict(resolve([
+                (f"endpoint '{candidate.endpoint_name}'", list(candidate.parameters)),
+                (f"model '{call_model}'", list(candidate.params_for_model(call_model))),
+            ]).values),
+        }
+
+    def unusable(data: dict[str, Any]) -> str | None:
+        if not data.get("choices"):
+            return "no choices"
+        return None if extract_response_text(data).strip() else "empty content"
+
+    outcome = await side_call(
+        body_json, chain, model, build, params,
+        purpose=PURPOSE_SUMMARIZER, timeout=httpx.Timeout(timeout, connect=15.0),
+        section="the summary", consequence="The conversation went on without a new summary.",
+        accept=unusable,
     )
-    headers = auth_headers(endpoint.api_key)
-    # `temperature` is a default here, not a fixed value -- a configured
-    # parameter at any layer overrides it.
-    body: dict[str, Any] = {
-        "model": model or "gpt-4",
-        "messages": [
-            {"role": "system", "content": prompt or DEFAULT_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.2,
-        "stream": False,
-    }
-    body = apply_to_body(body, configured or {})
-
-    started = time.monotonic()
-    try:
-        data, status_code = await _do_forward(
-            "POST", url, headers, json.dumps(body).encode(),
-            httpx.Timeout(timeout, connect=15.0),
-            provider=endpoint.provider or "",
-            base_url=endpoint.base_url,
-            api_key=endpoint.api_key,
-            configured=configured,
-        )
-    except Exception as exc:
-        logger.exception("Summarization LLM request failed")
-        record_llm_call(
-            body_json or {},
-            purpose=PURPOSE_SUMMARIZER,
-            latency_ms=(time.monotonic() - started) * 1000.0,
-            status_code=0,
-            response_data=None,
-            messages=body.get("messages"),
-            endpoint_id=endpoint.id,
-            endpoint_name=endpoint.name,
-            provider=endpoint.provider or "",
-            model_requested=body.get("model", ""),
-            error=f"{type(exc).__name__}: {exc}"[:500],
-        )
-        return _degraded(f"{type(exc).__name__}")
-
-    record_llm_call(
-        body_json or {},
-        purpose=PURPOSE_SUMMARIZER,
-        latency_ms=(time.monotonic() - started) * 1000.0,
-        status_code=status_code,
-        response_data=data,
-        messages=body.get("messages"),
-        endpoint_id=endpoint.id,
-        endpoint_name=endpoint.name,
-        provider=endpoint.provider or "",
-        model_requested=body.get("model", ""),
-    )
-
-    if status_code != 200:
-        return _degraded(f"the endpoint returned {status_code}")
-
-    choices = data.get("choices") or []
-    if not choices:
-        return _degraded("the endpoint returned no choices")
-    from app.services.upstream import extract_response_text
-    content = extract_response_text(data).strip()
-    if not content:
-        return _degraded("the endpoint returned empty content")
-
-    return content
+    if outcome.data is None:
+        return _degraded(f"the endpoint returned {outcome.last_error}")
+    return extract_response_text(outcome.data).strip()
 
 
 def build_summary_context_block(summary: str) -> str:
@@ -482,10 +462,11 @@ async def maybe_summarize(
                 user_settings.summarization_model,
                 prompt,
                 existing_summary=prior_summary,
-                configured=summarizer_parameters(
-                    user_settings, endpoint, user_settings.summarization_model
-                ),
+                # The user's layer only. The endpoint's and the model's are
+                # resolved per attempt, because a failover carries its own.
+                configured=summarizer_parameters(user_settings, None, ""),
                 body_json=body_json,
+                user_id=user_id,
             )
             degraded = bool(body_json.pop("_gitv_summarizer_degraded", False))
             empty_delta = bool(body_json.pop("_gitv_summarizer_empty_delta", False))

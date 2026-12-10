@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pydantic import ValidationError
 
+from app.models.endpoint import Endpoint
 from app.services.llm_params import ParameterDef, validate_params
 from app.services.summarization import compute_boundary_hash, maybe_summarize
 from app.services.verification import check_response
@@ -338,9 +339,9 @@ class TestSummarizationDegradationAndEmptyDelta:
             summarization_prompt="Summarize",
             summarization_parameters_json="[]",
         )
-        endpoint = SimpleNamespace(
-            id="ep1", name="Mock", base_url="http://mock", api_base_path="",
-            api_key="", provider="", parameters_json="[]",
+        # A real endpoint row: the summarizer reads its On failure settings.
+        endpoint = Endpoint(
+            id="ep1", user_id="u1", name="Mock", base_url="http://mock", api_key="", provider="",
         )
 
         body_json = {"messages": list(msgs)}
@@ -349,6 +350,7 @@ class TestSummarizationDegradationAndEmptyDelta:
             patch("app.services.summarization.resolve_memory_rule", AsyncMock(return_value=None)),
             patch("app.services.summarization.load_summary", AsyncMock(return_value=existing)),
             patch("app.services.summarization.save_summary", AsyncMock()) as mock_save,
+            patch("app.services.proxy._do_forward", AsyncMock(return_value=({"error": {}}, 502))),
         ):
             out = await maybe_summarize(body_json, "u1", "chat1")
 

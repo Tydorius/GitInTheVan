@@ -177,14 +177,14 @@ class TestSummarize:
     @pytest.mark.asyncio
     async def test_one_call_and_the_summary_comes_back(self, admin_client, httpx_mock):
         client, _, _ = admin_client
-        candidate = await _candidate(client)
+        chain = await _chain(client)
 
         httpx_mock.add_response(
             url=f"{MOCK_URL}/v1/chat/completions",
             json={"choices": [{"message": {"role": "assistant", "content": "- decided X"}}]},
         )
         summary = await compaction.summarize(
-            candidate, "test-model", [], [{"role": "user", "content": "hello"}], ""
+            chain, "test-model", [], [{"role": "user", "content": "hello"}], ""
         )
         assert summary == "- decided X"
         assert len(httpx_mock.get_requests()) == 1
@@ -196,13 +196,13 @@ class TestSummarize:
     @pytest.mark.asyncio
     async def test_prior_summary_is_rolled_in(self, admin_client, httpx_mock):
         client, _, _ = admin_client
-        candidate = await _candidate(client)
+        chain = await _chain(client)
         httpx_mock.add_response(
             url=f"{MOCK_URL}/v1/chat/completions",
             json={"choices": [{"message": {"content": "rolled"}}]},
         )
         await compaction.summarize(
-            candidate, "test-model", [], [{"role": "user", "content": "new"}], "old summary"
+            chain, "test-model", [], [{"role": "user", "content": "new"}], "old summary"
         )
         sent = json.loads(httpx_mock.get_requests()[0].content)
         assert "old summary" in sent["messages"][1]["content"]
@@ -210,38 +210,39 @@ class TestSummarize:
     @pytest.mark.asyncio
     async def test_a_failed_summary_returns_none_and_does_not_raise(self, admin_client, httpx_mock):
         client, _, _ = admin_client
-        candidate = await _candidate(client)
+        chain = await _chain(client)
         httpx_mock.add_response(
             url=f"{MOCK_URL}/v1/chat/completions", status_code=500, json={"error": "nope"}
         )
         assert await compaction.summarize(
-            candidate, "test-model", [], [{"role": "user", "content": "x"}], ""
+            chain, "test-model", [], [{"role": "user", "content": "x"}], ""
         ) is None
 
     @pytest.mark.asyncio
     async def test_empty_content_is_treated_as_a_failure(self, admin_client, httpx_mock):
         client, _, _ = admin_client
-        candidate = await _candidate(client)
+        chain = await _chain(client)
         httpx_mock.add_response(
             url=f"{MOCK_URL}/v1/chat/completions",
             json={"choices": [{"message": {"content": "   "}}]},
         )
         assert await compaction.summarize(
-            candidate, "test-model", [], [{"role": "user", "content": "x"}], ""
+            chain, "test-model", [], [{"role": "user", "content": "x"}], ""
         ) is None
 
     @pytest.mark.asyncio
     async def test_nothing_to_fold_short_circuits(self, admin_client, httpx_mock):
         client, _, _ = admin_client
-        candidate = await _candidate(client)
-        assert await compaction.summarize(candidate, "m", [], [], "prior") == "prior"
+        chain = await _chain(client)
+        assert await compaction.summarize(chain, "m", [], [], "prior") == "prior"
 
 
-async def _candidate(client):
-    """An endpoint the summariser can call, built the way the loop builds it."""
+async def _chain(client, **fields):
+    """The chain the summariser is called on: one endpoint, as the loop builds
+    it for an endpoint with no failover."""
     resp = await client.post(
         "/api/endpoints",
-        json={"name": "Compactor", "base_url": MOCK_URL, "api_key": "sk-compact", "default_model": "test-model"},
+        json={"name": "Compactor", "base_url": MOCK_URL, "api_key": "sk-compact", "default_model": "test-model", **fields},
     )
     assert resp.status_code == 201
     from sqlalchemy import select
@@ -252,7 +253,7 @@ async def _candidate(client):
 
     async with async_session() as db:
         row = (await db.execute(select(Endpoint).where(Endpoint.id == resp.json()["id"]))).scalar_one()
-        return _endpoint_to_candidate(row, "test-model")
+        return [_endpoint_to_candidate(row, "test-model")]
 
 
 class TestRotation:

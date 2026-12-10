@@ -29,6 +29,7 @@ import pytest
 
 from app.models.endpoint import Endpoint
 from app.models.map import MapStage
+from app.services.routing import _endpoint_to_candidate
 
 OK = {"choices": [{"message": {"role": "assistant", "content": "text"}}]}
 JUDGE_OK = {
@@ -162,14 +163,14 @@ class TestMapStageVerification:
         async def fake_resolve(db, stage, user_id):
             return endpoint, "gemini-2.0-flash"
 
-        async def fake_params(db, stage, ep, model, user_id):
-            return {}
+        async def fake_chain(db, stage, ep, user_id):
+            return [_endpoint_to_candidate(ep)], []
 
         async def fake_body(content, stage):
             return [{"role": "user", "content": content}]
 
         monkeypatch.setattr(map_pipeline, "_resolve_verification_endpoint", fake_resolve)
-        monkeypatch.setattr(map_pipeline, "_stage_verification_parameters", fake_params)
+        monkeypatch.setattr(map_pipeline, "_stage_verification_chain", fake_chain)
         monkeypatch.setattr(map_pipeline, "_build_stage_verification_body", fake_body)
 
         patcher, calls = _forward_returning((JUDGE_OK, 200))
@@ -190,14 +191,14 @@ class TestMapStageVerification:
         async def fake_resolve(db, stage, user_id):
             return _endpoint(), "m"
 
-        async def fake_params(db, stage, ep, model, user_id):
-            return {}
+        async def fake_chain(db, stage, ep, user_id):
+            return [_endpoint_to_candidate(ep)], []
 
         async def fake_body(content, stage):
             return [{"role": "user", "content": content}]
 
         monkeypatch.setattr(map_pipeline, "_resolve_verification_endpoint", fake_resolve)
-        monkeypatch.setattr(map_pipeline, "_stage_verification_parameters", fake_params)
+        monkeypatch.setattr(map_pipeline, "_stage_verification_chain", fake_chain)
         monkeypatch.setattr(map_pipeline, "_build_stage_verification_body", fake_body)
 
         patcher, _ = _forward_returning(({"error": {}}, 404))
@@ -338,8 +339,8 @@ class TestThroughTheRealPipeline:
 
     @pytest.mark.asyncio
     async def test_a_dead_judge_says_so_in_the_run(self, admin_client, httpx_mock):
-        """The end the whole phase turns on: the reply still goes through, and
-        the run states that the rule did not process."""
+        """The end the whole phase turns on: the reply still goes through, now
+        with a note saying the rule did not run, and the run states it too."""
         from tests.test_debug_pipeline import latest_run
 
         client, _, api_key = admin_client
@@ -355,7 +356,10 @@ class TestThroughTheRealPipeline:
             headers={"Authorization": f"Bearer {api_key}"},
         )
         assert resp.status_code == 200
-        assert resp.json()["choices"][0]["message"]["content"] == "text"
+        assert resp.json()["choices"][0]["message"]["content"] == (
+            "text\n\n[OOC: GitV: The 'No Purple Prose' check failed: model 'judge-model' failed on "
+            "endpoint 'Main' (HTTP 404: nope). The reply was not checked.]"
+        )
 
         run = await latest_run(uid)
         note = run["verification_data"]["check_history"][0]["thinking"]

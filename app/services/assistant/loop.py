@@ -206,17 +206,20 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
     allowed_names = {t.name for t in allowed}
     schemas = schemas_for(allowed)
 
-    resolved = await llm.resolve_assistant_candidate(ctx.user_id)
-    if resolved is None:
+    route = await llm.resolve_assistant_route(ctx.user_id)
+    if route is None:
         yield "error", {
             "code": "no_endpoint",
             "message": "No assistant endpoint is configured. Choose one on the Settings page.",
         }
         return
-    candidate, model, user_layer = resolved
+    chain, model, user_layer = route.chain, route.named, route.user_layer
 
     tool_calls_used = 0
     queue: list[dict[str, Any]] = []
+    # Fallbacks the pane has been told of this turn: a tool loop can reach the
+    # same one in every round, and it is news once.
+    told: set[str] = set()
 
     # ---- resume ----------------------------------------------------------
     if decision is not None:
@@ -313,9 +316,9 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
 
     yield "meta", {
         "conversation_id": ctx.conversation_id,
-        "model": model,
-        "endpoint_name": candidate.endpoint_name,
-        "endpoint_id": candidate.endpoint_id,
+        "model": route.first_model,
+        "endpoint_name": chain[0].endpoint_name,
+        "endpoint_id": chain[0].endpoint_id,
         "tool_calls_used": tool_calls_used,
         "tool_call_cap": cap,
         "yolo": yolo,
@@ -334,7 +337,7 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
             plan = compaction_mod.plan(messages, compaction, budget_tokens)
             if plan.needs_summary and plan.fold_through > 0:
                 summary = await compaction_mod.summarize(
-                    candidate,
+                    chain,
                     model,
                     user_layer,
                     messages[: plan.fold_through],
@@ -363,8 +366,8 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
             )
             outbound = [{"role": "system", "content": system_prompt}, *plan.messages]
 
-            data, status, _latency = await llm.call_chat(
-                candidate,
+            data, status, _latency, fallback = await llm.call_chat(
+                chain,
                 model,
                 outbound,
                 tools=schemas,
@@ -372,6 +375,12 @@ async def _run_locked(  # noqa: C901 - the turn algorithm is one readable sequen
                 timeout=llm.DEFAULT_TIMEOUT_SECONDS,
             )
             usage_totals["llm_calls"] += 1
+            # The turn's header names the endpoint and model it started with.
+            # An answer from a later attempt is said out loud, not left to
+            # look like theirs.
+            if fallback and fallback not in told:
+                told.add(fallback)
+                yield "error", {"code": "upstream_fallback", "message": fallback, "terminal": False}
 
             usage = extract_usage(data) or {}
             usage_totals["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)

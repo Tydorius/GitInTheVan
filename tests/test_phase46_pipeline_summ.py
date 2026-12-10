@@ -171,7 +171,7 @@ class TestMapPipelineHistoryWindowAndCantripOps:
         with (
             patch("app.services.admin.get_caps", new=AsyncMock(return_value={"max_map_stages": 5, "max_driver_callable_turns": 3})),
             patch.object(map_pipeline_mod, "_resolve_stage_endpoint", new=AsyncMock(return_value=([ep], "test-model"))),
-            patch.object(map_pipeline_mod, "stage_parameters", new=AsyncMock(return_value=({}, {}))),
+            patch.object(map_pipeline_mod, "stage_parameter_layers", new=AsyncMock(return_value=([], []))),
             patch.object(map_pipeline_mod, "_forward_stage_llm", side_effect=fake_forward),
         ):
             result = await run_map_pipeline(
@@ -247,7 +247,7 @@ class TestMapPipelineHistoryWindowAndCantripOps:
         with (
             patch("app.services.admin.get_caps", new=AsyncMock(return_value={"max_map_stages": 5, "max_driver_callable_turns": 3})),
             patch.object(map_pipeline_mod, "_resolve_stage_endpoint", new=AsyncMock(return_value=([ep], "test-model"))),
-            patch.object(map_pipeline_mod, "stage_parameters", new=AsyncMock(return_value=({}, {}))),
+            patch.object(map_pipeline_mod, "stage_parameter_layers", new=AsyncMock(return_value=([], []))),
             patch.object(cantrip_mod, "process_cantrips", side_effect=fake_process_cantrips),
             patch.object(cantrip_mod, "apply_history_ops", side_effect=fake_apply_history_ops, create=True),
             patch.object(map_pipeline_mod, "_forward_stage_llm", side_effect=fake_forward),

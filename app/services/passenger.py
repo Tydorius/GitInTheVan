@@ -31,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session
-from app.services.debug_metrics import PURPOSE_PASSENGER, record_llm_call
+from app.services.debug_metrics import PURPOSE_PASSENGER, error_message, record_llm_call
 from app.services.llm_params import apply_to_body, parse_params, resolve
 
 logger = logging.getLogger(__name__)
@@ -175,6 +175,7 @@ class PassengerHandler:
         self, tag: str, instructions: str, context: str, model: str, n: int
     ) -> tuple[str | None, str]:
         from app.services.proxy import _build_upstream_url, _do_forward, _flag_injection_content, auth_headers
+        from app.services.upstream import _note_detail, _note_failed_call
 
         # Read-side injection flagging, same as lorebook/memory injections.
         await _flag_injection_content(self.user_id, instructions, f"passenger:{n}:instructions")
@@ -192,6 +193,8 @@ class PassengerHandler:
 
         last_error = "chain_failed"
         summary = ""
+        # Every attempt that failed, as the note the player gets names it.
+        failed: list[dict[str, str]] = []
         from app.services.routing import attempts_for
 
         # The model the script named, then what each endpoint allows on
@@ -223,6 +226,7 @@ class PassengerHandler:
             data: dict[str, Any] | None = None
             status_code = 0
             error = ""
+            failure = ""
             try:
                 data, status_code = await _do_forward(
                     "POST", url, headers, json.dumps(body).encode(),
@@ -257,14 +261,18 @@ class PassengerHandler:
                         )
                         return content, summary
                     error = "empty output"
+                    failure = "empty output"
                     last_error = "empty"
                 else:
                     error = f"status {status_code}"
+                    reason = _note_detail(error_message(data))
+                    failure = f"HTTP {status_code}" + (f": {reason}" if reason else "")
             except TimeoutError:
-                error = f"timeout after {self.timeout_seconds}s"
+                error = failure = f"timeout after {self.timeout_seconds}s"
                 last_error = "timeout"
             except Exception as exc:  # noqa: BLE001 -- degrade, never fail the reply
                 error = f"{type(exc).__name__}: {exc}"[:300]
+                failure = _note_detail(error)
                 last_error = "chain_failed"
 
             record_llm_call(
@@ -280,11 +288,19 @@ class PassengerHandler:
                 failover_attempt=attempt_no,
                 error=error,
             )
+            failed.append({
+                "endpoint": candidate.endpoint_name, "model": call_model, "error": failure,
+            })
 
         self._capture_error(
             n, last_error,
             f"Every candidate failed (tag '{tag or '(default)'}', last error: "
             f"{last_error}); the request forwards untouched.",
+        )
+        # The script gets nothing and the request goes on; the player is told.
+        _note_failed_call(
+            self.body_json, "A Passenger call" + (f" (tag '{tag}')" if tag else ""),
+            failed, "The script that asked for it got nothing.",
         )
         return None, last_error
 

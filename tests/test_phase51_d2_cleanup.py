@@ -411,8 +411,8 @@ class TestHistoryWindowThenDropIndices:
             ),
             patch.object(
                 map_pipeline_mod,
-                "stage_parameters",
-                new=AsyncMock(return_value=({}, {})),
+                "stage_parameter_layers",
+                new=AsyncMock(return_value=([], [])),
             ),
             patch.object(cantrip_service, "process_cantrips", side_effect=fake_process_cantrips),
             patch.object(map_pipeline_mod, "_forward_stage_llm", side_effect=fake_forward),

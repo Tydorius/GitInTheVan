@@ -18,16 +18,18 @@ Tag groups expand at pipeline entry, in `resolve_group_tags()`, before any activ
 
 ## Endpoint role tags
 
-Separate from resource activation tags. Every endpoint carries a **Role Tag** — `default`, `driver`, `navigator`, `writing`, `validation`, `rules`, `tool_use`, or `custom` (with a free-text **Custom Tag Name** when `custom` is selected) — plus a numeric **Priority**. Endpoints sharing a role tag form a failover chain, tried in priority order (ties break on creation order). On *any* failure — any HTTP status other than 200, or a connection error, with no retryable/non-retryable distinction — the next candidate in the chain is tried. Candidates can differ in model, API key, and provider, which is the point: a free-tier key failing over to a paid one. Only when every candidate in the chain has failed does the request return an error.
+Separate from resource activation tags. Every endpoint carries a **Role Tag** — `default`, `driver`, `navigator`, `writing`, `validation`, `rules`, `tool_use`, or `custom` (with a free-text **Custom Tag Name** when `custom` is selected) — plus a numeric **Priority**. A role tag is for being picked: a map stage, a Passenger call or a verification rule asks for endpoints by role, and **Priority** orders the ones that carry it (ties break on creation order). Candidates can differ in model, API key, and provider.
 
-The failover chain applies to: the Driver call, map stages, and — since 0.24.0 — the verification judge call and the verification retry call. It does not currently apply inside the Driver-Callable tool loop's internal forwards.
+A shared tag does not make one endpoint another's backup (0.55.0). What a failed call does is the endpoint's own **On failure** setting, in the endpoint dialog: a retry with its Default Model (**Also try the Default Model**, on unless turned off), then the endpoint picked as its **Failover endpoint**, which follows its own settings. A link must be to one of the user's own enabled endpoints; a disabled or deleted one ends the chain there. The attempt list is `attempts_for()` in `routing.py`, and the setting reaches every call GitInTheVan makes — the Driver call and its tool rounds, map stages and the check of their output, the verification judge and the verification retry, Passenger calls, both summarizers, the lexicon compile, a cantrip draft and this Assistant. A map stage or a Passenger call that picks its endpoints by tag still starts on each endpoint carrying the tag, in Priority order; each then follows its own On failure settings.
+
+When every attempt has failed, the reply says so: the main reply and a map stage return the failure as the chat reply (`[OOC: GitV: The main reply failed: …]`), a judge lets the reply through unchecked with a note, a Passenger call resolves to `null` with a note, a summarizer goes on without a new summary with a note, and the Assistant reports it in its pane. A reply that arrived from a later attempt carries a note naming what failed and what answered. The notes are built by `build_notice()` and stripped from the history the client sends back.
 
 ## Where tags appear in the UI
 
 - **Tags tab** (Tags and Groups page): every lorebook and cantrip in one table with its activation tag and Public/Private visibility toggle.
 - **Groups tab** (Tags and Groups page): create/edit tag groups, pick member lorebooks/cantrips, toggle group Active.
 - Per-resource cards (Lorebooks, Cantrips, Verification Rules, Maps, Memory Rules) each show and let you edit that resource's own tag directly.
-- **Endpoints page**: Role Tag and Priority fields per endpoint, under Failover configuration.
+- **Endpoints page**: Role Tag and Priority fields per endpoint, and the **On failure** section of the Edit Endpoint dialog (Also try the Default Model, Failover endpoint, Model to use on the failover endpoint).
 
 ## See also
 

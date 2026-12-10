@@ -615,6 +615,20 @@ class TestMutate:
         assert "occurs 0 times" in out and "occurs 2 times" in out
         assert code.read_bytes() == twice
 
+    def test_a_file_that_cannot_be_read_is_one_the_mutation_could_not_be_applied_to(
+        self, mutate, tmp_path, capsys
+    ):
+        """A wrong path is not a run to make: a batch of mutations reads exit 1
+        as a test having failed."""
+        missing = tmp_path / "nowhere" / "calc.py"
+
+        rc = mutate.main(["--file", str(missing), "--old", "x * 2", "--new", "x * 3", "--", str(tmp_path)])
+
+        out = capsys.readouterr().out
+        assert rc == 2 and "COULD NOT APPLY" in out
+        assert "RESULT" not in out and "Traceback" not in out
+        assert not missing.parent.exists()
+
     def test_a_run_that_cannot_collect_is_errored_not_caught(self, mutate, tiny_project, capsys):
         code, pytest_args = tiny_project
         before = code.read_bytes()

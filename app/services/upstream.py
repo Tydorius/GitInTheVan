@@ -6,6 +6,8 @@ import re
 import sys
 import time
 import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -397,18 +399,6 @@ def _note_detail(text: str, limit: int = 200) -> str:
     return flat if len(flat) <= limit else flat[:limit].rstrip() + "…"
 
 
-def _notice_text(text: str) -> str:
-    """A note's text with its square brackets replaced.
-
-    GitV notes are stripped from the history the client resends, up to the
-    first `]` (`command_tags.GITV_NOTICE_PATTERN`). A bracket in a
-    provider's reason or an endpoint's name would end the note early and
-    leave the rest in the history, where the next request sends it to the
-    model. A reason is text an upstream controls.
-    """
-    return text.replace("[", "(").replace("]", ")")
-
-
 def _what_failed(attempts: list[dict[str, str]]) -> str:
     """"model 'x' failed on endpoint 'y' (why)" for each failed attempt, in order."""
     return "; ".join(
@@ -445,10 +435,165 @@ def _note_fallback(body_json: dict[str, Any], notice: str) -> None:
     from app.services.lexicon import build_notice
 
     pending = body_json.setdefault("_gitv_pending_notices", [])
-    stamped = build_notice(_notice_text(notice))
+    stamped = build_notice(notice)
     if stamped not in pending:
         pending.append(stamped)
     debug_capture_response(body_json, "endpoint_fallback", "Endpoint Fallback", detail=notice)
+
+
+def _note_failed_call(
+    body_json: dict[str, Any] | None, section: str, failed: list[dict[str, str]], consequence: str
+) -> None:
+    """Tell the player that a call failed on every attempt, and what happens instead.
+
+    The caller decides what that failure means for the request -- a judge
+    lets the reply through unchecked, a Passenger call comes back empty --
+    and the player is told either way: a step that did not run must not look
+    like one that did. `section` reads as the player should see it, already
+    capitalised. The same note is queued once.
+    """
+    if body_json is None or not failed:
+        return
+    from app.services.debug import debug_capture_response
+    from app.services.lexicon import build_notice
+
+    text = f"{section} failed: {_what_failed(failed)}. {consequence}"
+    stamped = build_notice(text)
+    pending = body_json.setdefault("_gitv_pending_notices", [])
+    if stamped not in pending:
+        pending.append(stamped)
+    debug_capture_response(body_json, "call_failure", "Call Failure", detail=text)
+
+
+@dataclass
+class SideCall:
+    """How a call made with `side_call` ended.
+
+    `data` is the 200 body of the attempt that answered, or None when every
+    attempt failed. `failed` names each attempt that failed, as the notes do.
+    """
+
+    data: dict[str, Any] | None
+    endpoint_name: str = ""
+    model: str = ""
+    attempts: int = 0
+    failed: list[dict[str, str]] = field(default_factory=list)
+    last_error: str = ""
+    last_status: int = 0
+    # The note that says an earlier attempt failed, blank when the first
+    # attempt answered. It is queued on `body_json` when there is one; a
+    # caller that reports the fallback its own way reads it here.
+    fallback: str = ""
+
+
+async def side_call(
+    body_json: dict[str, Any] | None,
+    chain: list[FailoverEndpoint],
+    named: str,
+    build: Callable[[FailoverEndpoint, str], dict[str, Any]],
+    params: Callable[[FailoverEndpoint, str], dict[str, Any]],
+    *,
+    purpose: str,
+    timeout: httpx.Timeout,
+    section: str,
+    consequence: str = "",
+    accept: Callable[[dict[str, Any]], str | None] | None = None,
+    stage_index: int | None = None,
+    stamp: Callable[[dict[str, Any]], None] | None = None,
+) -> SideCall:
+    """A call GitInTheVan issues itself, with the endpoint's On failure attempts.
+
+    The summarizers, a lexicon compile, a map stage's check and the Assistant
+    each build a request of their own. This gives each of them the attempts
+    the main reply gets (`attempts_for`): on every endpoint of the chain, the
+    model the call named or the endpoint's Default Model, the Default Model
+    once more when the endpoint asks, then the endpoint linked as its
+    failover. `build` makes the body for an endpoint and a model; `params`
+    gives the configured parameters for them, resolved afresh for every
+    attempt because endpoints carry different parameters. `stamp` writes what
+    the pipeline owns into the body after the configured parameters, so no
+    parameter layer can move it.
+
+    A reply that arrived after a failure is announced through `body_json` for
+    `section`, and so is a call that failed on every attempt, `consequence`
+    saying what happens instead. A caller that reports its own failures passes
+    an empty `consequence`. `accept` returns why a 200 body cannot be used, or
+    None when it can; such a body counts as a failed attempt.
+    """
+    from app.services.debug_metrics import error_message, record_llm_call
+
+    forward_fn = _resolve_proxy_override("_do_forward", _do_forward)
+
+    def record(
+        candidate: FailoverEndpoint, model: str, attempt_no: int, started: float,
+        status_code: int, data: dict[str, Any] | None, messages: list[dict[str, Any]] | None, error: str,
+    ) -> None:
+        record_llm_call(
+            body_json or {}, purpose=purpose,
+            latency_ms=(time.monotonic() - started) * 1000.0,
+            status_code=status_code, response_data=data, messages=messages,
+            stage_index=stage_index,
+            endpoint_id=candidate.endpoint_id, endpoint_name=candidate.endpoint_name,
+            provider=candidate.provider or "", model_requested=model,
+            failover_attempt=attempt_no, error=error,
+        )
+
+    attempts = attempts_for(chain, named)
+    failed: list[dict[str, str]] = []
+    for attempt_no, attempt in enumerate(attempts):
+        candidate = attempt.candidate
+        model = attempt.model or "gpt-4"
+        configured = params(candidate, model)
+        body = apply_to_body(build(candidate, model), configured)
+        # The pipeline owns streaming for a call it makes itself: a configured
+        # `stream` parameter cannot turn it into an SSE read.
+        body["stream"] = False
+        if stamp:
+            stamp(body)
+        upstream_url = _build_upstream_url(
+            candidate.base_url, "/v1/chat/completions", candidate.api_base_path
+        )
+        started = time.monotonic()
+        data: dict[str, Any] | None = None
+        status_code = 0
+        failure = ""
+        try:
+            data, status_code = await forward_fn(
+                "POST", upstream_url, auth_headers(candidate.api_key), json.dumps(body).encode(), timeout,
+                provider=candidate.provider or "", base_url=candidate.base_url,
+                api_key=candidate.api_key, configured=configured,
+            )
+            if status_code == 200 and isinstance(data, dict):
+                failure = (accept(data) or "") if accept else ""
+                if not failure:
+                    record(candidate, model, attempt_no, started, 200, data, body.get("messages"), "")
+                    note = (
+                        _fallback_notice(
+                            failed, candidate.endpoint_name, model, attempt.default_retry, section, named
+                        ) if failed else ""
+                    )
+                    if note and body_json is not None:
+                        _note_fallback(body_json, note)
+                    return SideCall(data, candidate.endpoint_name, model, attempt_no + 1, failed, fallback=note)
+            else:
+                reason = _note_detail(error_message(data))
+                failure = f"HTTP {status_code}" + (f": {reason}" if reason else "")
+        except Exception as exc:  # a call GitInTheVan makes itself degrades; it never raises
+            failure = "timed out" if isinstance(exc, TimeoutError) else _note_detail(
+                f"{type(exc).__name__}: {exc}"
+            )
+        logger.info("%s: endpoint '%s' did not answer (%s)", section, candidate.endpoint_name, failure)
+        record(candidate, model, attempt_no, started, status_code, data, body.get("messages"), failure)
+        failed.append({"endpoint": candidate.endpoint_name, "model": model, "error": failure})
+
+    if failed and body_json is not None and consequence:
+        _note_failed_call(
+            body_json, f"{section[0:1].upper()}{section[1:]}", failed, consequence
+        )
+    return SideCall(
+        None, attempts=len(attempts), failed=failed,
+        last_error=failed[-1]["error"] if failed else "", last_status=status_code,
+    )
 
 
 def failure_reply(
@@ -470,7 +615,7 @@ def failure_reply(
     section = failure.get("section") or "the request"
     failed_text = _what_failed(failure.get("failed") or [])
     text = f"{section[0:1].upper()}{section[1:]} failed: {failed_text}"
-    content = build_notice(_notice_text(text))
+    content = build_notice(text)
     debug_capture_response(
         body_json, "upstream_failure", "Upstream Failure",
         content_after=content,
@@ -518,8 +663,7 @@ async def forward_llm_chain(
     model sent. A candidate's ``model`` is its endpoint's Default Model and is
     sent only when the request names none. Which attempts a failure may go on
     to -- the Default Model, the endpoint linked as its failover -- is
-    ``attempts_for``, the same list the judge, a map stage and a Passenger
-    call walk.
+    ``attempts_for``, the same list every call walks.
 
     A reply that arrived after a failure carries a notice naming what failed;
     when nothing is left to try, the failure is left on the body for

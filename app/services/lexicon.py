@@ -12,14 +12,14 @@ request is forwarded. This module is the Python side of both:
   validates and installs the cantrip in-request.
 
 Every failure degrades to "forward untouched, write nothing": a compile that
-cannot run costs the user an absent entry, never a failed reply. Sandbox and
-replay runs never write.
+cannot run costs the user an absent entry, never a failed reply, and the
+reply carries a note saying it did not run. Sandbox and replay runs never
+write.
 """
 from __future__ import annotations
 
 import json
 import logging
-import time
 from typing import Any
 
 import httpx
@@ -40,8 +40,9 @@ from app.services.admin import get_admin_settings
 from app.services.cantrip import test_cantrip
 from app.services.content_guard import check_size, log_sanitize_flags, log_scan_findings
 from app.services.deno_runner import validate_cantrip_syntax
-from app.services.llm_params import apply_to_body, parse_params, resolve
+from app.services.llm_params import ParamDef, parse_params, resolve
 from app.services.lorebook_writes import guard_entry_content
+from app.services.routing import FailoverEndpoint
 from app.services.safety_scanner import scan_cantrip
 
 logger = logging.getLogger(__name__)
@@ -71,8 +72,15 @@ def build_notice(text: str) -> str:
     """An OOC notice GitV appends to a reply. Only notices carrying the GitV
     marker are stripped from later requests (command_tags.GITV_NOTICE_PATTERN)
     -- a blanket [OOC: ...] strip would eat player-authored OOC notes.
+
+    Square brackets in the text are replaced. The strip ends at the first
+    `]`, so a bracket in a provider's reason, an endpoint's name or a script's
+    error would end the notice early and leave the rest in the history, where
+    the next request sends it to the model. That is text GitInTheVan does not
+    control.
     """
-    return f"[OOC: GitV: {text}]"
+    safe = text.replace("[", "(").replace("]", ")")
+    return f"[OOC: GitV: {safe}]"
 
 
 def _writes_isolated(body_json: dict[str, Any]) -> bool:
@@ -95,79 +103,79 @@ def resolve_action_identity(
 
 
 def lexicon_parameters(
-    user_settings: UserSettings | None, endpoint: Endpoint | None, model: str
+    user_settings: UserSettings | None, candidate: FailoverEndpoint, model: str
 ) -> dict[str, Any]:
-    """Resolve the lexicon call's parameters.
+    """Resolve a lexicon call's parameters for the endpoint being tried.
 
-    Layers, broadest first: the user's lexicon settings, the endpoint the
-    compile will actually run on, that endpoint's entry for the model in play.
-    The lexicon layer is the closest thing to the message, so it wins.
+    Layers, broadest first: the user's lexicon settings, the endpoint, that
+    endpoint's entry for the model in play. The endpoint's and the model's
+    are read off the candidate, so a failover endpoint carries its own.
     """
-    from app.services.routing import endpoint_parameters, model_parameter_map
-
-    layers = []
+    layers: list[tuple[str, list[ParamDef]]] = []
     if user_settings is not None:
         layers.append((
             "user settings (lexicon)",
             parse_params(user_settings.lexicon_parameters_json, "user settings"),
         ))
-    if endpoint is not None:
-        layers.append((f"endpoint '{endpoint.name}'", endpoint_parameters(endpoint)))
-        layers.append((f"model '{model}'", model_parameter_map(endpoint).get(model, [])))
+    layers.append((f"endpoint '{candidate.endpoint_name}'", list(candidate.parameters)))
+    layers.append((f"model '{model}'", list(candidate.params_for_model(model))))
     return dict(resolve(layers).values)
 
 
 async def load_lexicon_endpoints(
     db: AsyncSession, user_id: str
 ) -> tuple[UserSettings | None, list[Endpoint]]:
-    """Ordered endpoint chain for lexicon work: the dedicated lexicon pick,
-    else the summarizer's endpoint (same long-context summarizing shape), else
-    the default endpoint, else the first enabled endpoint. Deduplicated and
-    enabled-only; each candidate is a failover hop.
+    """The endpoint a lexicon call starts on, then the ones linked to it as failovers.
+
+    The start is the dedicated lexicon pick, else the summarizer's endpoint
+    (same long-context summarizing shape), else the default endpoint, else the
+    first enabled endpoint. What follows is what the user linked: an endpoint
+    that fails hands over only as its own On failure settings say.
 
     A user with no settings row yet (never opened Settings) gets the defaults:
-    enabled, first-enabled-endpoint chain. The enabled check lives in the
+    enabled, first-enabled-endpoint start. The enabled check lives in the
     caller so it can distinguish "disabled" from "no row".
     """
+    from app.services.routing import with_failover_links
+
     settings = (
         await db.execute(select(UserSettings).where(UserSettings.user_id == user_id))
     ).scalar_one_or_none()
 
-    candidate_ids = []
+    candidate_ids: list[str] = []
     if settings is not None:
         candidate_ids = [
-            settings.lexicon_endpoint_id,
-            settings.summarization_endpoint_id,
-            settings.default_endpoint_id,
+            cid for cid in (
+                settings.lexicon_endpoint_id,
+                settings.summarization_endpoint_id,
+                settings.default_endpoint_id,
+            ) if cid
         ]
-    chain: list[Endpoint] = []
-    if any(candidate_ids):
+    start: Endpoint | None = None
+    if candidate_ids:
         rows = (
             await db.execute(
                 select(Endpoint).where(
-                Endpoint.id.in_([c for c in candidate_ids if c]),
-                Endpoint.user_id == user_id,
-            )
+                    Endpoint.id.in_(candidate_ids),
+                    Endpoint.user_id == user_id,
+                )
             )
         ).scalars().all()
         by_id = {e.id: e for e in rows if e.enabled}
-        for cid in candidate_ids:
-            ep = by_id.get(cid or "")
-            if ep is not None and ep not in chain:
-                chain.append(ep)
+        start = next((by_id[cid] for cid in candidate_ids if cid in by_id), None)
 
-    if not chain:
-        first_enabled = (
+    if start is None:
+        start = (
             await db.execute(
                 select(Endpoint)
                 .where(Endpoint.user_id == user_id, Endpoint.enabled.is_(True))
                 .order_by(Endpoint.priority, Endpoint.created_at)
             )
         ).scalars().first()
-        if first_enabled is not None:
-            chain.append(first_enabled)
 
-    return settings, chain
+    if start is None:
+        return settings, []
+    return settings, await with_failover_links(db, [start], user_id)
 
 
 def _format_transcript(messages: list[dict[str, Any]]) -> str:
@@ -188,101 +196,71 @@ def _system_prompt_excerpt(messages: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _content_of(data: dict[str, Any]) -> str:
+    choices = data.get("choices") or []
+    message = choices[0].get("message") or {} if choices else {}
+    return str(message.get("content") or "")
+
+
 async def _side_llm_call(
     body_json: dict[str, Any],
-    user_id: str,
-    settings: UserSettings,
+    settings: UserSettings | None,
     chain: list[Endpoint],
     messages: list[dict[str, Any]],
     label: str,
+    section: str,
+    consequence: str = "",
 ) -> tuple[str | None, dict[str, Any]]:
-    """One LLM call across the failover chain, recorded per attempt.
+    """One LLM call from the endpoint `chain` starts on, with that endpoint's
+    On failure attempts, recorded per attempt.
 
-    Returns (content, info) — content is None when every candidate failed.
-    Never raises: callers degrade on failure.
+    Returns (content, info) — content is None when every attempt failed, and
+    `body_json` then takes the note for `section` unless the caller reports
+    the failure itself (`consequence` empty). Never raises: callers degrade
+    on failure.
     """
     from app.services.debug import debug_capture, debug_capture_response
-    from app.services.debug_metrics import PURPOSE_LEXICON, record_llm_call
-    from app.services.proxy import _build_upstream_url, _do_forward, auth_headers
+    from app.services.debug_metrics import PURPOSE_LEXICON
+    from app.services.routing import _endpoint_to_candidate
+    from app.services.upstream import side_call
 
-    for attempt, endpoint in enumerate(chain):
-        model = endpoint.default_model or "gpt-4"
-        configured = lexicon_parameters(settings, endpoint, model)
-        url = _build_upstream_url(
-            endpoint.base_url, "/v1/chat/completions", endpoint.api_base_path or ""
-        )
-        headers = auth_headers(endpoint.api_key)
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": 0.2,
-            "stream": False,
-        }
-        body = apply_to_body(body, configured)
+    def build(candidate: FailoverEndpoint, model: str) -> dict[str, Any]:
+        # `temperature` is a default here, not a fixed value -- a configured
+        # parameter at any layer overrides it.
+        return {"model": model, "messages": messages, "temperature": 0.2}
 
-        started = time.monotonic()
-        error = ""
-        data: dict[str, Any] | None = None
-        status_code = 0
-        try:
-            data, status_code = await _do_forward(
-                "POST", url, headers, json.dumps(body).encode(),
-                httpx.Timeout(120.0, connect=15.0),
-                provider=endpoint.provider or "",
-                base_url=endpoint.base_url,
-                api_key=endpoint.api_key,
-                configured=configured,
-            )
-            if status_code == 200 and isinstance(data, dict):
-                content = ""
-                choices = data.get("choices") or []
-                if choices:
-                    message = choices[0].get("message") or {}
-                    content = str(message.get("content") or "")
-                if content.strip():
-                    record_llm_call(
-                        body_json, purpose=PURPOSE_LEXICON,
-                        latency_ms=(time.monotonic() - started) * 1000.0,
-                        status_code=status_code, response_data=data,
-                        messages=body.get("messages"),
-                        endpoint_id=endpoint.id, endpoint_name=endpoint.name,
-                        provider=endpoint.provider or "",
-                        model_requested=model,
-                        failover_attempt=attempt,
-                    )
-                    debug_capture_response(
-                        body_json, f"{label}_llm", f"{label} (LLM)",
-                        detail=f"Compiled on '{endpoint.name}'"
-                        + (f" after {attempt} failover(s)" if attempt else ""),
-                        content_after=content[:2000],
-                        metadata={
-                            "endpoint": endpoint.name, "model": model,
-                            "failover_attempt": attempt,
-                        },
-                    )
-                    return content, {"endpoint": endpoint.name, "model": model, "attempts": attempt + 1}
-            error = f"status {status_code}"
-        except Exception as exc:  # noqa: BLE001 -- degrade, never fail the reply
-            error = f"{type(exc).__name__}: {exc}"[:300]
+    def unusable(data: dict[str, Any]) -> str | None:
+        return None if _content_of(data).strip() else "empty output"
 
-        record_llm_call(
-            body_json, purpose=PURPOSE_LEXICON,
-            latency_ms=(time.monotonic() - started) * 1000.0,
-            status_code=status_code, response_data=data,
-            messages=body.get("messages"),
-            endpoint_id=endpoint.id, endpoint_name=endpoint.name,
-            provider=endpoint.provider or "",
-            model_requested=model,
-            failover_attempt=attempt,
-            error=error,
-        )
-
-    debug_capture(
-        body_json, f"{label}_error", f"{label}",
-        detail=f"Did not run: every endpoint failed ({error}). Nothing written.",
-        metadata={"error": error},
+    outcome = await side_call(
+        body_json, [_endpoint_to_candidate(ep) for ep in chain], "", build,
+        lambda candidate, model: lexicon_parameters(settings, candidate, model),
+        purpose=PURPOSE_LEXICON, timeout=httpx.Timeout(120.0, connect=15.0),
+        section=section, consequence=consequence, accept=unusable,
     )
-    return None, {"error": error}
+
+    if outcome.data is None:
+        debug_capture(
+            body_json, f"{label}_error", f"{label}",
+            detail=f"Did not run: every attempt failed ({outcome.last_error}). Nothing written.",
+            metadata={"error": outcome.last_error},
+        )
+        return None, {"error": outcome.last_error}
+
+    content = _content_of(outcome.data)
+    debug_capture_response(
+        body_json, f"{label}_llm", f"{label} (LLM)",
+        detail=f"Compiled on '{outcome.endpoint_name}'"
+        + (f" after {outcome.attempts - 1} failover(s)" if outcome.attempts > 1 else ""),
+        content_after=content[:2000],
+        metadata={
+            "endpoint": outcome.endpoint_name, "model": outcome.model,
+            "failover_attempt": outcome.attempts - 1,
+        },
+    )
+    return content, {
+        "endpoint": outcome.endpoint_name, "model": outcome.model, "attempts": outcome.attempts,
+    }
 
 
 def _parse_profile(text: str) -> dict[str, Any] | None:
@@ -512,16 +490,18 @@ async def run_lexicon_compile(
 
     try:
         content, info = await _side_llm_call(
-            body_json, user_id, settings, chain,
+            body_json, settings, chain,
             [
                 {"role": "system", "content": LEXICON_SYSTEM_PROMPT},
                 {"role": "user", "content": "\n\n".join(user_parts)},
             ],
             label="lexicon",
+            section="the lexicon compile",
+            consequence=f"Nothing was written for '{name_arg}'.",
         )
     except Exception:
         logger.exception("Lexicon compile failed for '%s'", name_arg)
-        content = None
+        content, info = None, {}
 
     if not content:
         result["status"] = "failed"
@@ -617,13 +597,16 @@ async def _draft_cantrip(
         f"Conversation context it will run in:\n{_context_snapshot(body_json.get('messages', []))}\n---\n"
         "Write the cantrip. Return JSON only."
     )
-    content, _ = await _side_llm_call(
-        body_json, user_id, settings, chain,
+    # The draft reports its own failure in its notice, so no note is queued
+    # for one; a call that failed over still leaves its fallback note.
+    content, info = await _side_llm_call(
+        body_json, settings, chain,
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         label="cantrip_draft",
+        section="the cantrip draft",
     )
     if not content:
-        return "", "", "drafting model call failed"
+        return "", "", f"drafting model call failed ({info.get('error') or 'no output'})"
     data = _parse_profile(content)
     if not data or not str(data.get("code") or "").strip():
         return "", "", "draft output unparseable"

@@ -591,6 +591,30 @@ class TestPassengerPipeline:
         rows = await _llm_rows()
         assert any(r.purpose == "passenger" and r.context == "live" for r in rows)
 
+    async def test_e2e_a_call_whose_every_attempt_fails_is_written_into_the_reply(
+        self, admin_client, httpx_mock
+    ):
+        """The script gets null and the request goes on untouched; the player
+        is told, in the reply, that a call did not run."""
+        client, _, api_key = admin_client
+        await _make_endpoint(client, "Driver", "driver.test")
+        await _make_endpoint(client, "Tools", "psg.test", role_tag="tool_use")
+        await _make_cantrip(client, PASSENGER_SCRIPT)
+        httpx_mock.add_response(url="http://psg.test/v1/chat/completions", status_code=500,
+                                json={"error": {"message": "out of credits"}})
+        httpx_mock.add_response(url="http://driver.test/v1/chat/completions",
+                                json=_upstream("The tavern door swings open."))
+
+        resp = await client.post("/v1/chat/completions", json=_chat_body("Hello"),
+                                 headers={"Authorization": f"Bearer {api_key}"})
+
+        assert resp.status_code == 200
+        assert resp.json()["choices"][0]["message"]["content"] == (
+            "The tavern door swings open.\n\n[OOC: GitV: A Passenger call (tag 'tool_use') failed: "
+            "model 'gpt-4' failed on endpoint 'Tools' (HTTP 500: out of credits). "
+            "The script that asked for it got nothing.]"
+        )
+
     async def test_disabled_returns_null_and_makes_no_call(
         self, admin_client, httpx_mock
     ):

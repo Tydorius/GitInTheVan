@@ -32,7 +32,7 @@ Then the pipeline branches on whether a map is active (`resolve_map()` — tag m
 7. Cantrips at `pre_driver` position (label "Cantrips (Pre-Driver)").
 8. `conversation_summarization` — rolling-hash-triggered summarization of older turns. When `summarization_block_size > 0` (0.46.0), summarization freezes older turns in fixed blocks instead of rewriting the summary on every turn, preserving provider prompt-cache prefixes.
 9. `scenario_summarization_post` — fires after cantrips/skills/lorebooks; controls final system-message size.
-9b. `lexicon_compiler` (Phase 29) — `<LEXICON:name>` compiles a lorebook entry via one side LLM call on the lexicon endpoint chain (own pick → summarizer → default → first enabled, with failover) and files it through the same guards as a hand-written entry. Runs here so the extraction sees the compressed history + summary; any failure degrades to "nothing written". Not captured as a messages snapshot — it changes no messages.
+9b. `lexicon_compiler` (Phase 29) — `<LEXICON:name>` compiles a lorebook entry via one side LLM call and files it through the same guards as a hand-written entry. The call starts on the lexicon pick, else the summarizer's endpoint, else the default, else the first enabled endpoint, and on failure follows that endpoint's On failure settings (0.55.0); it does not move on to the other picks. Runs here so the extraction sees the compressed history + summary. Any failure degrades to "nothing written"; a call that failed on every attempt leaves a note in the reply saying so. Not captured as a messages snapshot — it changes no messages.
 10. `writing_samples` — injects endpoint-attached writing samples before the last message.
 11. `driver_callable` — if any active cantrip has Driver-Callable checked and turns remain, injects the `[TOOL ACCESS]` notification listing callable tools.
 12. `prefill` — normalizes prefill formatting for endpoints that support it.
@@ -47,11 +47,12 @@ The request is then forwarded. **What changes when verification or Driver-Callab
 1. LLM response received — via plain forward, the failover chain, or the Driver-Callable tool loop (which itself makes 1+ upstream calls, each one recorded to `run.llm_calls`).
 2. `pre_navigator_cantrips` — cantrips at `pre_navigator` position run against `context.response.content`; can rewrite the response text.
 3. `forbidden_words` — fast string-match scan of the (possibly cantrip-modified) response; matches are logged and, if the Navigator is enabled, prepended to the verification prompt as `[FORBIDDEN CONTENT DETECTED]`.
-4. `verification` (via `run_verification_loop`) — runs configured, tag-activated rules in order; on violation, resubmits (Add Instructions or Rewrite strategy) up to the rule's retry limit. A rule that could not run (endpoint unreachable) is captured as "not enabled"/skipped, never as approved.
+4. `verification` (via `run_verification_loop`) — runs configured, tag-activated rules in order; on violation, resubmits (Add Instructions or Rewrite strategy) up to the rule's retry limit. A rule that could not run (endpoint unreachable) is captured as "not enabled"/skipped, never as approved, and since 0.55.0 the reply carries a note saying the check did not run.
 5. `post_navigator_cantrips` — final-cleanup cantrips at `post_navigator` position, run on the verified/approved response.
 6. Response memories extracted — `<memstore>` tags parsed out of content and saved (`memory_extraction`), unless this is a replay (memory writes are explicitly suppressed for replays — see `debug-and-sandbox.md`).
 7. `bypass_decoding` — reverses the request-side bypass encoding if one was applied.
 8. `llm_response` — final captured content (and reasoning/thinking, if present) for the Debug trace.
+9. GitV notes queued on the request (`[OOC: GitV: …]`: a reply that failed over, a call that could not run) are appended to the reply in `finalize_response()`, after verification, so none is ever judged. They are stripped from the history the client sends back.
 
 Steps 2–5 are skipped if the response has no `choices` or empty content. The Driver-Callable tool loop, when active, runs its own sub-loop of upstream calls *before* step 2, and shares the same post-processing (2–7) once it exits the loop.
 
@@ -60,14 +61,14 @@ Steps 2–5 are skipped if the response has no `choices` or empty content. The D
 For each stage, in `stage_order`:
 
 1. `map_stage_cantrips` — cantrips bound to this stage (`only_ids`) run first.
-2. `map_stage_parameters` — resolved parameter layers for this stage's endpoint/model.
+2. `map_stage_parameters` — the stage's parameter layers, resolved for the endpoint the stage landed on. The call itself resolves them again for each attempt it makes, because an endpoint tried later carries its own parameters.
 3. `map_stage` — records the resolved endpoint, output mode, resource list (with `sticky` flags), verification/driver-callable config.
-4. Stage's LLM call (`_forward_stage_llm`), recorded via `record_llm_call(purpose="MAP_STAGE", ...)`.
+4. Stage's LLM call (`_forward_stage_llm`), recorded via `record_llm_call(purpose="MAP_STAGE", ...)`. It gets the endpoint's On failure attempts; a reply that failed over carries a note, and when every attempt has failed the failure becomes the chat reply, naming the stage and the map.
 5. `map_stage_output` — the stage's raw response content.
-6. `map_stage_verification` (if `stage.verification_enabled`) — approve/reject/errored, does not stop the chain on rejection (logs a warning and continues).
+6. `map_stage_verification` (if `stage.verification_enabled`) — approve/reject/errored, does not stop the chain on rejection (logs a warning and continues). The judge's call gets its judge endpoint's On failure attempts; when the check cannot run the stage's output is kept unchecked and the reply says so.
 7. Forbidden-words scan (uncaptured as its own named stage inside the map loop; a match becomes sticky system context for later stages, or a logged warning if it lands in the final stage with nothing downstream to fix it).
 
-Each stage rebuilds its request from a pristine `base_messages` snapshot, not the previous stage's mutated list — earlier injections do not compound unless a resource is marked **sticky** (persists into every later stage) or the stage's `output_mode` is `persist`/`sanitize` (see `#maps` → Output Modes and Sticky vs Stage-Only Resources). When a stage sets `history_window > 0` (0.46.0; `0` = full history), that stage only sees the system messages plus the newest `history_window` non-system turns (always preserving the newest user message). `discard` output never reaches later stages. If `Map.final_verification_enabled` (0.44.0) is true, the user's global verification rules also run on the map's final output. Driver-Callable turns configured on a map stage are recorded but **not wired up** — the tool loop only runs on the non-map path, so a map stage's tools are never offered to that stage's LLM.
+Each stage rebuilds its request from a pristine `base_messages` snapshot, not the previous stage's mutated list — earlier injections do not compound unless a resource is marked **sticky** (persists into every later stage) or the stage's `output_mode` is `persist`/`sanitize` (see `#maps` → Output Modes and Sticky vs Stage-Only Resources). When a stage sets `history_window > 0` (0.46.0; `0` = full history), that stage only sees the system messages plus the newest `history_window` non-system turns (always preserving the newest user message). `discard` output never reaches later stages. If `Map.final_verification_enabled` (0.44.0) is true, the user's global verification rules also run on the map's final output. A stage with Driver-Callable turns and cantrips bound to it runs its tool loop inside the stage (0.33.0): each round is forwarded like the stage's first call, with the endpoint's On failure attempts (0.55.0), and a failure or a note from a round is moved back onto the request's own body.
 
 ## See also
 

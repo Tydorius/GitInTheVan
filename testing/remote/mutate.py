@@ -18,7 +18,8 @@ a verdict:
     ERRORED    the run could not collect, or crashed
 
 Exit 0 when caught, 1 when survived or errored, 2 when the mutation could not
-be applied. The file is written back in every case. Stdlib only, Python 3.10+.
+be applied, a file that cannot be read included. The file is written back in
+every case. Stdlib only, Python 3.10+.
 """
 
 from __future__ import annotations
@@ -75,8 +76,12 @@ def main(argv: list[str] | None = None) -> int:
     if not pytest_args:
         parser.error("give the pytest arguments after --")
 
-    original = args.file.read_bytes()
-    source = original.decode("utf-8")
+    try:
+        original = args.file.read_bytes()
+        source = original.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"COULD NOT APPLY: {args.file} cannot be read as text ({exc})")
+        return 2
     if "\r\n" in source:
         # A mutation may span lines: match it in the file's own line endings.
         args.old = _crlf(args.old)

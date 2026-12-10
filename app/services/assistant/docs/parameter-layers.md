@@ -27,9 +27,16 @@ Concretely, for the Driver call: `_apply_llm_parameters()` in `proxy.py` builds 
 
 Every layer is provenance-tagged: `ResolvedParams.sources` records which label supplied each final value, which is what the Debug "LLM Parameters" stage displays.
 
-## Seven independent call sites
+## Where the layers are applied
 
-There is no shared forwarder. Each of these applies `apply_to_body()` itself, and each is a place a future change can silently skip parameter application if it doesn't call it: the Driver call, the failover retry, the LiteLLM-provider forward path, the verification judge call, the verification retry call, both summarizers (conversation and scenario), and both map-stage call paths (generation and stage verification). Hard-coded values in these call sites (e.g. the judge's `max_tokens: 200`, a summarizer's default temperature) are seed defaults, not fixed values — a configured layer must be able to override them.
+Each call site resolves its own layers, and resolves them again for every attempt it makes, because an endpoint tried later carries its own parameters (rule 20). There are four places, and each is a place a future change can silently skip parameter application if it doesn't call `apply_to_body()`:
+
+- `forward_llm_chain()` in `upstream.py` — the Driver call, the verification retry and the Driver-Callable tool rounds.
+- `side_call()` in `upstream.py` — the calls GitInTheVan makes itself: a map stage's check, both summarizers (conversation and scenario), the lexicon compile, a cantrip draft and this Assistant. Each passes a `params` callback, called once per attempt.
+- `check_response()` in `verification.py` — the verification judge, and `_call_chain()` in `passenger.py` — Passenger. Both build a request per attempt.
+- `_forward_stage_llm()` in `map_pipeline.py` — a map stage's generation, its tool rounds included, through `stage_parameter_values()`.
+
+Hard-coded values in these call sites (e.g. the judge's `max_tokens: 200`, a summarizer's default temperature) are seed defaults, not fixed values — a configured layer must be able to override them.
 
 ## LiteLLM routing (provider endpoints)
 

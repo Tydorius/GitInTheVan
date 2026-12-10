@@ -15,7 +15,7 @@ from app.services.llm_params import ParamDef, resolve
 from app.services.map_pipeline import run_map_pipeline
 from app.services.pipeline_order import run_pre_forward_ordered
 from app.services.proxy import _forward_streaming_with_memory, _forward_with_failover
-from app.services.routing import FailoverEndpoint
+from app.services.routing import FailoverEndpoint, _endpoint_to_candidate
 from app.services.skills import inject_skills
 from app.services.summarization import maybe_summarize, summarize_messages
 from app.services.verification import (
@@ -277,6 +277,7 @@ class TestMapPipelineBugfixes:
             verification_enabled=True,
             verification_max_retries=1,
             verification_instructions="Check",
+            verification_parameters_json="[]",
             output_mode="persist",
             resources=[],
         )
@@ -316,8 +317,8 @@ class TestMapPipelineBugfixes:
             patch("app.services.map_pipeline.async_session", return_value=mock_session),
             patch("app.services.map_pipeline._resolve_stage_endpoint", AsyncMock(return_value=([ep], "gpt-4"))),
             patch("app.services.map_pipeline._resolve_verification_endpoint", AsyncMock(return_value=(ep, "gpt-4"))),
-            patch("app.services.map_pipeline.stage_parameters", AsyncMock(return_value=({}, {}))),
-            patch("app.services.map_pipeline._stage_verification_parameters", AsyncMock(return_value={})),
+            patch("app.services.map_pipeline.stage_parameter_layers", AsyncMock(return_value=([], []))),
+            patch("app.services.map_pipeline._stage_verification_chain", AsyncMock(return_value=([_endpoint_to_candidate(ep)], []))),
             patch("app.services.map_pipeline._forward_stage_llm", AsyncMock(side_effect=stage_calls)) as mock_stage_llm,
             patch("app.services.proxy._do_forward", AsyncMock(side_effect=judge_calls)),
             patch("app.services.admin.get_caps", AsyncMock(return_value={"max_map_stages": 10, "max_driver_callable_turns": 5, "max_verification_retries": 3})),
@@ -383,7 +384,7 @@ class TestMapPipelineBugfixes:
         with (
             patch("app.services.map_pipeline.async_session", return_value=mock_session),
             patch("app.services.map_pipeline._resolve_stage_endpoint", AsyncMock(return_value=([ep], "gpt-4"))),
-            patch("app.services.map_pipeline.stage_parameters", AsyncMock(return_value=({}, {}))),
+            patch("app.services.map_pipeline.stage_parameter_layers", AsyncMock(return_value=([], []))),
             patch("app.services.admin.get_caps", AsyncMock(return_value={"max_map_stages": 10, "max_driver_callable_turns": 5, "max_verification_retries": 3})),
             patch("app.services.map_pipeline._inject_stage_instructions", AsyncMock(side_effect=lambda b, *_: b)),
             patch("app.services.map_pipeline._inject_stage_lorebooks", AsyncMock(side_effect=lambda b, *_: b)),
