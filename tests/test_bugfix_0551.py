@@ -28,9 +28,18 @@ class _FakeResponse:
         return {"object": "list", "data": [{"id": "qwen3-32b"}, {"id": "llama-4-scout"}]}
 
 
+class _Calls(list):
+    """The upstream URLs asked, in order; `auth` holds each request's
+    Authorization header, "" when it had none."""
+
+    def __init__(self):
+        super().__init__()
+        self.auth: list[str] = []
+
+
 @pytest.fixture
 def fake_models_server(monkeypatch):
-    calls: list[str] = []
+    calls = _Calls()
     real_get = httpx.AsyncClient.get
 
     # The test client is an httpx.AsyncClient too: only the upstream is faked.
@@ -42,6 +51,7 @@ def fake_models_server(monkeypatch):
         # As httpx does: a credential-less bearer is an illegal header value.
         if any(str(v).strip() == "Bearer" for v in headers.values()):
             raise httpx.LocalProtocolError("Illegal header value b'Bearer '")
+        calls.auth.append(headers.get("Authorization", ""))
         return _FakeResponse()
 
     monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
@@ -81,6 +91,8 @@ class TestOpenAICompatibleModelList:
         assert resp.status_code == 200, resp.text
         assert resp.json()["models"] == ["llama-4-scout", "qwen3-32b"]
         assert fake_models_server == ["http://10.0.0.139:8080/v1/models"]
+        # A server protected by a static key (llama-swap behind a proxy) gets it.
+        assert fake_models_server.auth == ["Bearer sk-local"]
 
     @pytest.mark.asyncio
     async def test_a_keyless_endpoint_is_probed_without_an_authorization_header(
@@ -94,6 +106,7 @@ class TestOpenAICompatibleModelList:
         resp = await client.get(f"/api/endpoints/{ep_id}/models")
         assert resp.status_code == 200, resp.text
         assert resp.json()["models"] == ["llama-4-scout", "qwen3-32b"]
+        assert fake_models_server.auth == [""]
 
     @pytest.mark.asyncio
     async def test_provider_litellm_cannot_list_falls_back_to_probe(
