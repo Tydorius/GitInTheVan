@@ -575,6 +575,8 @@ export interface AssistantConversation {
 export interface Cantrip {
   id: string
   name: string
+  /** Set on create and import: Passenger Role Tags none of your enabled endpoints has. */
+  import_warnings?: string[]
   description?: string
   llm_instructions?: string
   code?: string

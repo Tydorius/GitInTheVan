@@ -256,6 +256,25 @@ def auth_headers(api_key: str) -> dict[str, str]:
     return headers
 
 
+# Providers LiteLLM reaches through its generic `openai/` client, at a URL
+# the endpoint gives. LiteLLM does not know these names itself.
+OPENAI_COMPATIBLE_PROVIDERS = frozenset({"openai_compatible", "custom_openai"})
+
+
+def upstream_root(base_url: str, api_base_path: str = "") -> str:
+    """The one root every path to an endpoint starts from.
+
+    The base URL plus the API Base Path, or `/v1` when that is blank -- what
+    the endpoint form promises ("leave blank for /v1"). Chat, streaming,
+    Passenger calls and the model list all hang off it: `<root>/chat/completions`,
+    `<root>/models`. LiteLLM's `openai/` client takes it as `api_base`. Before
+    0.55.1 that client got the bare base URL, so a blank API Base Path posted
+    to `<base>/chat/completions` while the model list asked `<base>/v1/models`,
+    and no single base URL worked for both.
+    """
+    return _build_upstream_url(base_url, "/v1", api_base_path)
+
+
 def _build_upstream_url(base_url: str, path: str, api_base_path: str = "") -> str:
     if api_base_path:
         if api_base_path.endswith("/chat/completions"):
@@ -919,6 +938,11 @@ async def _do_forward(
     deliberate rather than incidental.
     """
     if provider:
+        if provider in OPENAI_COMPATIBLE_PROVIDERS:
+            # Every caller built `url` from the endpoint's base URL and API
+            # Base Path; its root is what LiteLLM's `openai/` client needs.
+            # Passing the bare base URL dropped both `/v1` and the path.
+            base_url = _litellm_api_base(url, base_url)
         litellm_fn = _resolve_proxy_override("_do_forward_litellm", _do_forward_litellm)
         return await litellm_fn(body, provider, base_url, api_key, timeout, configured)
 
@@ -948,6 +972,19 @@ async def _do_forward(
             {"error": {"message": response.text, "type": "upstream_error"}},
             response.status_code,
         )
+
+
+def _litellm_api_base(url: str, base_url: str) -> str:
+    """The `api_base` LiteLLM's `openai/` client gets for a chat URL.
+
+    LiteLLM appends `/chat/completions` itself, so the root is the URL without
+    it. A URL that does not end that way is not a chat URL the caller built;
+    the base URL with `/v1` is the form's own default then.
+    """
+    suffix = "/chat/completions"
+    if url.endswith(suffix):
+        return url[: -len(suffix)]
+    return upstream_root(base_url)
 
 
 async def _do_forward_litellm(
@@ -985,9 +1022,18 @@ async def _do_forward_litellm(
 
     kwargs: dict[str, Any] = {"api_key": api_key}
 
-    if provider in ("openai_compatible", "custom_openai"):
+    # For an OpenAI-compatible provider `base_url` is the endpoint's root
+    # (`upstream_root`): base URL plus API Base Path, or `/v1`.
+    posted_to = ""
+    if provider in OPENAI_COMPATIBLE_PROVIDERS:
         litellm_model = f"openai/{model}"
         kwargs["api_base"] = base_url
+        # The OpenAI client refuses to send anything without a key ("Missing
+        # credentials"), so a keyless server -- llama-swap, a LAN gateway --
+        # could never be reached. A server that wants no key ignores the
+        # header; one that wants a key has one set.
+        kwargs["api_key"] = api_key or "no-key"
+        posted_to = f"{base_url.rstrip('/')}/chat/completions"
 
     is_gemini_family = (
         provider in ("gemini", "vertex_ai", "google")
@@ -1034,7 +1080,10 @@ async def _do_forward_litellm(
 
     timeout_seconds = timeout.read if hasattr(timeout, "read") and timeout.read else settings.request_timeout
 
-    logger.info("litellm forward: provider=%s model=%s stream=%s", provider, model, stream)
+    logger.info(
+        "litellm forward: provider=%s model=%s stream=%s%s",
+        provider, model, stream, f" url={posted_to}" if posted_to else "",
+    )
 
     try:
         response = await litellm.acompletion(
@@ -1112,8 +1161,14 @@ async def _do_forward_litellm(
                 error_msg = msg or str(exc)
                 break
 
+        # A 404 from an OpenAI-compatible server is nearly always the URL, and
+        # LiteLLM's own message does not say which one it posted to. First,
+        # because a note cuts the reason to 200 characters.
+        if posted_to:
+            error_msg = f"POST {posted_to}: {error_msg}"
+
         if status_code < 500:
-            logger.warning("litellm forward error (%d): %s", status_code, error_msg[:200])
+            logger.warning("litellm forward error (%d): %s", status_code, error_msg[:300])
         else:
             logger.exception("litellm forward error: %s", exc)
 

@@ -175,6 +175,7 @@ class PassengerHandler:
         self, tag: str, instructions: str, context: str, model: str, n: int
     ) -> tuple[str | None, str]:
         from app.services.proxy import _build_upstream_url, _do_forward, _flag_injection_content, auth_headers
+        from app.services.routing import resolve_endpoints_by_tag
         from app.services.upstream import (
             _fallback_notice,
             _note_detail,
@@ -191,6 +192,12 @@ class PassengerHandler:
 
         async with async_session() as db:
             chain = await _resolve_chain(db, self.user_id, tag, body_json=self.body_json)
+            # A tag nothing carries sends the call to the default endpoint.
+            # The player reads the tag as the call's address, so a failure
+            # there has to say it never reached an endpoint with that tag.
+            tag_unmatched = bool(tag) and bool(chain) and not await resolve_endpoints_by_tag(
+                db, self.user_id, tag
+            )
 
         if not chain:
             self._capture_error(
@@ -329,9 +336,14 @@ class PassengerHandler:
             f"{last_error}); the request forwards untouched.",
         )
         # The script gets nothing and the request goes on; the player is told.
+        consequence = "The script that asked for it got nothing."
+        if tag_unmatched:
+            consequence = (
+                f"No enabled endpoint has Role Tag '{tag}', so it went to your "
+                f"default endpoint instead. {consequence}"
+            )
         _note_failed_call(
-            self.body_json, section[0:1].upper() + section[1:],
-            failed, "The script that asked for it got nothing.",
+            self.body_json, section[0:1].upper() + section[1:], failed, consequence,
         )
         return None, last_error
 

@@ -539,7 +539,11 @@ _DIRECT_PROBE_PROVIDERS = frozenset({"openai_compatible", "custom_openai"})
 
 
 async def _list_models_direct(endpoint: Endpoint) -> list[str]:
-    """Ask the endpoint's own server for its models at `{base}/v1/models`."""
+    """Ask the endpoint's own server for its models at `<root>/models`.
+
+    The root is `upstream_root`'s: base URL plus API Base Path, or `/v1`
+    when it is blank -- the same root chat and Passenger calls post under.
+    """
     models: list[str] = []
     try:
         import httpx

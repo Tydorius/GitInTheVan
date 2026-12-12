@@ -4,9 +4,22 @@ All notable changes to GitInTheVan are documented in this file.
 
 ## [0.55.1]
 
-Fixes **Fetch from provider** on OpenAI-compatible endpoints, and the findings of an adversarial review of 0.45.2–0.55.0: a call sent with a model nobody chose, steps that failed without a word, a strip rule that rewrote messages it did not match, and two tests that guarded nothing.
+Fixes **OpenAI-compatible endpoints**, whose chat requests ignored the API Base Path and whose Fetch from provider returned nothing. It also fixes the findings of an adversarial review of 0.45.2–0.55.0: a call sent with a model nobody chose, steps that failed without a word, a strip rule that rewrote messages it did not match, and two tests that guarded nothing. Imports now say when something you import expects an endpoint you don't have.
+
+### Added
+
+- **Importing something that expects an endpoint you don't have now says so.** A map stage's Endpoint Tag, or the Role Tag a cantrip's script passes to `context.passenger.call`, comes in without the endpoint it was built for. A tag none of your enabled endpoints carries doesn't fail: those calls quietly go to your default endpoint instead. Importing a cantrip or a map, installing one from a content pack, and creating a cantrip from pasted code now list each such tag, with the model the script asks for if it names one. They tell you to create an endpoint with that Role Tag (a Custom tag works), or to change the tag after import:
+  `Cantrip 'KoK Chronicle' uses Role Tag 'validation' and asks for model 'gemma4:12b', but none of your enabled endpoints has that tag. Create an endpoint with Role Tag 'validation' (a Custom tag works) that serves that model, or change the tag in the cantrip's script after import. Until then those calls go to your default endpoint.`
+  - The script is read, not run. A tag written as text, or as a name set once to text (`const TAG = "validation"`), is found. A tag the script works out while it runs is not.
 
 ### Fixed
+
+- **Chat and Passenger calls on an OpenAI-compatible endpoint ignored the API Base Path, and never added `/v1`.** With the provider set to `openai_compatible` (or `custom_openai`), the request went to `{base}/chat/completions`, whatever the API Base Path said. A server that answers under `/v1`, such as llama-swap, returned 404, even with the field left blank as its label says ("leave blank for /v1"). The model list, meanwhile, asked `{base}/v1/models`, so no base URL worked for both. **Every call now uses the same address**: the base URL, then the API Base Path, or `/v1` when it is blank. This covers chat, streaming, Passenger calls, verification, map stages, the model list and the Diagnostics connection test.
+  - **If you made chat work by ending the Base URL in `/v1`, the upgrade moves that `/v1` into the empty API Base Path for you** (migration 078). It applies only to OpenAI-compatible endpoints whose API Base Path is blank, and every call goes to the same address as before. Without it they would now go to `/v1/v1/...`.
+  - The API Base Path placeholder now reads `e.g. /api`, so it no longer looks like a value already filled in.
+- **An OpenAI-compatible endpoint with no API key could never chat.** The OpenAI client GitV uses for these refuses to send a request without a key (`Missing credentials`), so a keyless server such as llama-swap failed every chat and Passenger call. Such an endpoint now sends a stand-in key, which a server that needs no key ignores.
+- **A failed request to an OpenAI-compatible endpoint now names the URL it was sent to.** LiteLLM's error, like `NotFoundError: … Error code: 404`, never said which address it tried. The log and the failure note now start with it: `POST http://host:8080/v1/chat/completions: …`.
+- **A failed Passenger call whose tag matched no endpoint now says so.** The call had gone to your default endpoint, and the note named only the failure. A script's tag, such as `validation`, was easy to read as GitV's own Verification feature. The note now adds: `No enabled endpoint has Role Tag 'validation', so it went to your default endpoint instead.`
 
 - **Fetch from provider returned nothing for an endpoint whose provider is `openai_compatible` or `custom_openai`.** Since 0.45.2 every endpoint with a provider asked LiteLLM for its models, and LiteLLM does not know these two names (`'openai_compatible' is not a valid LlmProviders`), so the list was empty whatever URL was entered. They now ask the server itself at `{base}/v1/models`, as an endpoint with no provider does. Chat requests were not affected.
   - Any other provider still asks LiteLLM first, and when LiteLLM has nothing for it the same `/v1/models` request is tried before the list falls back to the endpoint's saved models.

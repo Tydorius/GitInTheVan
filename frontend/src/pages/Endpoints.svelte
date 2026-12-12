@@ -431,7 +431,7 @@
         </div>
         <div class="form-group">
           <label for="ep-path">API Base Path <span style="color: var(--text-dim);">(leave blank for /v1)</span></label>
-          <input id="ep-path" autocomplete="off" spellcheck="false" bind:value={form.api_base_path} placeholder="/api" />
+          <input id="ep-path" autocomplete="off" spellcheck="false" bind:value={form.api_base_path} placeholder="e.g. /api" />
         </div>
         <div class="form-group">
           <label for="ep-bypass">Content Bypass</label>

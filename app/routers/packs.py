@@ -546,6 +546,17 @@ async def install_file(
         local_id = await _create_local_resource(db, current_user.id, resource_type, data)
         digest = content_hash(resource_type, data)
 
+    # A cantrip's Passenger tags arrive without the endpoints they were built
+    # against (a map's are checked by `build_map_from_export`).
+    endpoint_warnings: list[str] = []
+    if resource_type == "cantrip":
+        from app.services.endpoint_needs import cantrip_needs, missing_endpoint_warnings
+
+        endpoint_warnings = await missing_endpoint_warnings(
+            db, current_user.id,
+            cantrip_needs(str(data.get("name") or req.file_path), str(data.get("code") or "")),
+        )
+
     item = InstalledItem(
         user_id=current_user.id,
         repo_id=None if req.fork else repo.id,
@@ -588,7 +599,7 @@ async def install_file(
             ],
         },
         "resources": children,
-        "warnings": outcome.warnings if outcome else [],
+        "warnings": (outcome.warnings if outcome else []) + endpoint_warnings,
         "requires_repos": outcome.requires_repos if outcome else [],
         "disclaimer": DISCLAIMER,
     }

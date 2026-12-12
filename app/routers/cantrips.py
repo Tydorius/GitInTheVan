@@ -169,6 +169,9 @@ class CantripResponse(BaseModel):
     response_tags: list[str] = []
     user_data_prefixes: list[str] = []
     card_edits_standing: bool = False
+    # Set when a cantrip comes in (created or imported): a Passenger Role Tag
+    # its script uses that none of the user's enabled endpoints has.
+    import_warnings: list[str] = []
 
 
 class CantripListItem(BaseModel):
@@ -554,7 +557,15 @@ async def create_cantrip(
     db.add(cantrip)
     await db.commit()
     await db.refresh(cantrip)
-    return _cantrip_to_response(cantrip)
+    response = _cantrip_to_response(cantrip)
+    # Pasted code is how a kit's cantrips usually arrive (the Assistant and
+    # API clients come this way too), so a create is checked like an import.
+    from app.services.endpoint_needs import cantrip_needs, missing_endpoint_warnings
+
+    response.import_warnings = await missing_endpoint_warnings(
+        db, current_user.id, cantrip_needs(cantrip.name, cantrip.code or ""),
+    )
+    return response
 
 
 @router.put("/{cantrip_id}")
@@ -940,8 +951,14 @@ async def import_cantrip(
     cantrip = await create_cantrip_from_data(db, current_user.id, data, is_active=False)
     await db.commit()
     await db.refresh(cantrip)
+
+    from app.services.endpoint_needs import cantrip_needs, missing_endpoint_warnings
+
+    import_warnings = await missing_endpoint_warnings(
+        db, current_user.id, cantrip_needs(cantrip.name, cantrip.code or ""),
+    )
     return CantripImportResponse(
-        **_cantrip_to_response(cantrip).model_dump(),
+        **{**_cantrip_to_response(cantrip).model_dump(), "import_warnings": import_warnings},
         source_format=parsed.source_format,
         scan=[
             ImportScanFinding(severity=f.severity, description=f.description, line=f.line)

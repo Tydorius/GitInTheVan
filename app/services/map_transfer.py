@@ -286,6 +286,14 @@ async def build_map_from_export(
     for resolved in result.resources:
         result.warnings.extend(resolved.warnings)
 
+    # The stages' Endpoint Tags and the embedded cantrips' Passenger tags
+    # come in without the endpoints they were built against.
+    from app.services.endpoint_needs import map_needs, missing_endpoint_warnings
+
+    result.warnings.extend(
+        await missing_endpoint_warnings(db, user_id, map_needs(data, embedded))
+    )
+
     return result
 
 

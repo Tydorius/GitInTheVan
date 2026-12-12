@@ -207,8 +207,17 @@ async def run_audit(
                     target_ep.name, provider, test_model, bool(target_ep.api_key),
                 )
 
+                from app.services.upstream import OPENAI_COMPATIBLE_PROVIDERS, upstream_root
+
+                # The same root the chat path uses, so this test checks the
+                # URL a real request goes to.
+                litellm_base = (
+                    upstream_root(target_ep.base_url, target_ep.api_base_path or "")
+                    if provider in OPENAI_COMPATIBLE_PROVIDERS
+                    else target_ep.base_url
+                )
                 response_data, status_code = await _do_forward_litellm(
-                    test_body_bytes, provider, target_ep.base_url, target_ep.api_key, timeout,
+                    test_body_bytes, provider, litellm_base, target_ep.api_key, timeout,
                 )
 
                 logger.debug(

@@ -197,12 +197,16 @@
         response_tags: (response_tags_text || '').split(',').map((s: string) => s.trim().toLowerCase()).filter(Boolean),
         override_scan: false,
       }
-      await withScanOverride((overrideScan: boolean) =>
+      const creating = !editingId
+      const saved: any = await withScanOverride((overrideScan: boolean) =>
         editingId
           ? api.updateCantrip(editingId, { ...payload, override_scan: overrideScan })
           : api.createCantrip({ ...payload, override_scan: overrideScan }),
       )
       showForm = false; resetForm(); await withScroll(load)
+      // A new script naming a Passenger Role Tag none of your endpoints has.
+      const endpointNotes = creating ? (saved?.import_warnings || []).join(' ') : ''
+      if (endpointNotes) notice = { kind: 'warn', text: `Saved "${saved.name}". ${endpointNotes}` }
     } catch (e: any) { error = e.message }
   }
 
@@ -404,9 +408,14 @@
       const findings: CantripImportResponse['scan'] = imported.scan || []
       const warnings = findings.filter((f) => f.severity !== 'critical')
       const flagged = warnings.map((f) => `${f.description}${f.line ? ` (line ${f.line})` : ''}`).join('; ')
+      // An endpoint the script expects and the user does not have is said
+      // here, at import, not first in a failed call's note mid-chat.
+      const endpointNotes = (imported.import_warnings || []).join(' ')
       notice = warnings.length
-        ? { kind: 'warn', text: `Imported "${imported.name}" inactive. The safety scanner reported ${warnings.length} warning${warnings.length === 1 ? '' : 's'}: ${flagged}. Review the code before turning it on.` }
-        : { kind: 'success', text: `Imported "${imported.name}" inactive. Review it, then turn it on.` }
+        ? { kind: 'warn', text: `Imported "${imported.name}" inactive. The safety scanner reported ${warnings.length} warning${warnings.length === 1 ? '' : 's'}: ${flagged}. Review the code before turning it on.${endpointNotes ? ' ' + endpointNotes : ''}` }
+        : endpointNotes
+          ? { kind: 'warn', text: `Imported "${imported.name}" inactive. ${endpointNotes}` }
+          : { kind: 'success', text: `Imported "${imported.name}" inactive. Review it, then turn it on.` }
       // Opens for editing: the name, and anything else, can be changed now.
       const fresh = cantrips.find((c: any) => c.id === imported.id) || imported
       startEdit(fresh)

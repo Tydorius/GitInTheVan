@@ -1676,6 +1676,31 @@ MIGRATIONS: list[tuple[str, str | dict[str, str]]] = [
         ALTER TABLE endpoints ADD COLUMN failover_model VARCHAR(128) DEFAULT '' NOT NULL;
         """,
     ),
+    (
+        "078_openai_compatible_v1_into_api_base_path",
+        # 0.55.1: an OpenAI-compatible endpoint's chat calls now post under
+        # base URL + API Base Path (or `/v1` when blank), as the model list
+        # always did. Before, they posted under the bare base URL, so a user
+        # who made chat work by ending the base URL in `/v1` would now get
+        # `/v1/v1`. Moving that `/v1` into the empty API Base Path keeps the
+        # address every call goes to exactly the same. The `/v1/` form runs
+        # first so its trailing slash goes too. MySQL counts characters with
+        # CHAR_LENGTH (LENGTH is bytes there).
+        {
+            "sqlite": """
+        UPDATE endpoints SET api_base_path = '/v1', base_url = SUBSTR(base_url, 1, LENGTH(base_url) - 4) WHERE provider IN ('openai_compatible', 'custom_openai') AND COALESCE(api_base_path, '') = '' AND base_url LIKE '%/v1/';
+        UPDATE endpoints SET api_base_path = '/v1', base_url = SUBSTR(base_url, 1, LENGTH(base_url) - 3) WHERE provider IN ('openai_compatible', 'custom_openai') AND COALESCE(api_base_path, '') = '' AND base_url LIKE '%/v1';
+        """,
+            "postgresql": """
+        UPDATE endpoints SET api_base_path = '/v1', base_url = SUBSTR(base_url, 1, LENGTH(base_url) - 4) WHERE provider IN ('openai_compatible', 'custom_openai') AND COALESCE(api_base_path, '') = '' AND base_url LIKE '%/v1/';
+        UPDATE endpoints SET api_base_path = '/v1', base_url = SUBSTR(base_url, 1, LENGTH(base_url) - 3) WHERE provider IN ('openai_compatible', 'custom_openai') AND COALESCE(api_base_path, '') = '' AND base_url LIKE '%/v1';
+        """,
+            "mysql": """
+        UPDATE endpoints SET api_base_path = '/v1', base_url = SUBSTR(base_url, 1, CHAR_LENGTH(base_url) - 4) WHERE provider IN ('openai_compatible', 'custom_openai') AND COALESCE(api_base_path, '') = '' AND base_url LIKE '%/v1/';
+        UPDATE endpoints SET api_base_path = '/v1', base_url = SUBSTR(base_url, 1, CHAR_LENGTH(base_url) - 3) WHERE provider IN ('openai_compatible', 'custom_openai') AND COALESCE(api_base_path, '') = '' AND base_url LIKE '%/v1';
+        """,
+        },
+    ),
 ]
 
 
