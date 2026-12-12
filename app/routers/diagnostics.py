@@ -31,6 +31,65 @@ class AuditResponse(BaseModel):
     all_passed: bool
 
 
+def _connectivity_result(
+    check: str, status_code: int, response_data: object, endpoint_name: str,
+    test_model: str, url: str,
+) -> DiagnosticResult:
+    """What one test request's status says about the endpoint.
+
+    Only an answer proves the endpoint works; a rate limit or a gateway
+    timeout proves it is reachable and keyed. Anything else is a failure.
+    Before 0.55.1 every other status passed as "Connection and auth
+    verified" -- a 404 from a wrong URL included, which is how an
+    OpenAI-compatible endpoint that could not answer a single chat looked
+    healthy here.
+    """
+    from app.services.debug_metrics import error_message
+    from app.services.upstream import _note_detail
+
+    where = f" at {url}" if url else ""
+    reason = _note_detail(error_message(response_data)) if status_code != 200 else ""
+    if status_code == 200:
+        return DiagnosticResult(
+            check=check, passed=True, message=f"Endpoint responded OK (model: {test_model})",
+            detail=f"Connection, auth and model verified{where}.",
+        )
+    if status_code == 429:
+        return DiagnosticResult(
+            check=check, passed=True, message="Endpoint returned 429 (rate limited)",
+            detail="Connection and auth verified, but the endpoint is rate-limiting requests. Try again later.",
+        )
+    if status_code == 504:
+        return DiagnosticResult(
+            check=check, passed=True, message="Endpoint returned 504 (gateway timeout)",
+            detail="The endpoint is reachable, but timed out generating. Try again.",
+        )
+    if status_code in (401, 403):
+        return DiagnosticResult(
+            check=check, passed=False, message=f"Endpoint returned {status_code} (auth error)",
+            detail=f"Check the API key for '{endpoint_name}'.",
+        )
+    if status_code == 404:
+        detail = (
+            f"Nothing answered{where}. Check the Base URL and API Base Path "
+            "(left blank, the API Base Path means /v1)"
+        )
+        if test_model == "test" or "model" in reason.lower():
+            detail += f", and that the model '{test_model}' exists on this endpoint"
+        return DiagnosticResult(
+            check=check, passed=False, message="Endpoint returned 404 (not found)",
+            detail=detail + "." + (f" The endpoint said: {reason}" if reason else ""),
+        )
+    hint = (
+        " No Default Model is set, so the test asked for a model named 'test'; set one and try again."
+        if test_model == "test" else ""
+    )
+    return DiagnosticResult(
+        check=check, passed=False, message=f"Endpoint returned {status_code}",
+        detail=(f"The request{where} failed" + (f": {reason}" if reason else "") + "." + hint),
+    )
+
+
 @router.get("/audit")
 async def run_audit(
     current_user: Annotated[User, Depends(get_current_user)],
@@ -225,46 +284,20 @@ async def run_audit(
                     status_code, str(response_data)[:500],
                 )
 
-                if status_code in (401, 403):
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (LiteLLM)",
-                        passed=False,
-                        message=f"Endpoint returned {status_code} (auth error)",
-                        detail=f"Check API key for '{target_ep.name}'.",
-                    ))
-                elif status_code == 200:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (LiteLLM)",
-                        passed=True,
-                        message=f"Endpoint responded OK (model: {test_model})",
-                        detail="Connection, auth, and model verified via LiteLLM.",
-                    ))
-                elif status_code == 429:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (LiteLLM)",
-                        passed=True,
-                        message="Endpoint returned 429 (rate limited)",
-                        detail="Connection and auth verified, but the endpoint is rate-limiting requests. The model is valid.",
-                    ))
-                elif status_code == 504:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (LiteLLM)",
-                        passed=True,
-                        message="Endpoint returned 504 (gateway timeout)",
-                        detail="Connection and auth verified, but the endpoint timed out generating. Try again.",
-                    ))
-                else:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (LiteLLM)",
-                        passed=True,
-                        message=f"Endpoint returned {status_code}",
-                        detail=f"Connection and auth verified via LiteLLM (provider: {provider}). Status {status_code} may indicate an issue with the test model '{test_model}'." if test_model == "test" else f"Connection and auth verified via LiteLLM (provider: {provider}).",
-                    ))
+                results.append(_connectivity_result(
+                    "Endpoint Connectivity (LiteLLM)", status_code, response_data,
+                    target_ep.name, test_model,
+                    f"{litellm_base.rstrip('/')}/chat/completions"
+                    if provider in OPENAI_COMPATIBLE_PROVIDERS else "",
+                ))
             else:
                 api_base_path = target_ep.api_base_path or ""
                 test_url = _build_upstream_url(target_ep.base_url, "/v1/chat/completions", api_base_path)
 
-                headers = {"Authorization": f"Bearer {target_ep.api_key}", "Content-Type": "application/json"}
+                from app.services.upstream import auth_headers
+
+                # No key, no header: httpx refuses `Bearer ` with nothing after it.
+                headers = auth_headers(target_ep.api_key)
                 test_body = {"model": test_model, "messages": [{"role": "user", "content": "test"}], "max_tokens": 1}
 
                 logger.debug(
@@ -280,41 +313,14 @@ async def run_audit(
                     resp.status_code, resp.text[:500] if resp.text else "",
                 )
 
-                if resp.status_code in (401, 403):
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (Direct)",
-                        passed=False,
-                        message=f"Endpoint returned {resp.status_code} (auth error)",
-                        detail=f"Check API key for '{target_ep.name}'.",
-                    ))
-                elif resp.status_code == 200:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (Direct)",
-                        passed=True,
-                        message=f"Endpoint responded OK (model: {test_model})",
-                        detail="Connection, auth, and model verified.",
-                    ))
-                elif resp.status_code == 429:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (Direct)",
-                        passed=True,
-                        message="Endpoint returned 429 (rate limited)",
-                        detail="Connection and auth verified, but the endpoint is rate-limiting requests. The model is valid.",
-                    ))
-                elif resp.status_code == 504:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (Direct)",
-                        passed=True,
-                        message="Endpoint returned 504 (gateway timeout)",
-                        detail="Connection and auth verified, but the endpoint timed out generating. Try again.",
-                    ))
-                else:
-                    results.append(DiagnosticResult(
-                        check="Endpoint Connectivity (Direct)",
-                        passed=True,
-                        message=f"Endpoint returned {resp.status_code}",
-                        detail=f"Connection and auth verified. Status {resp.status_code} may indicate the test model '{test_model}' is not valid for this endpoint." if test_model == "test" else "Connection and auth verified.",
-                    ))
+                try:
+                    resp_data = resp.json()
+                except ValueError:
+                    resp_data = {"error": {"message": resp.text[:300]}}
+                results.append(_connectivity_result(
+                    "Endpoint Connectivity (Direct)", resp.status_code, resp_data,
+                    target_ep.name, test_model, test_url,
+                ))
         except Exception as e:
             results.append(DiagnosticResult(
                 check="Endpoint Connectivity",
