@@ -15,7 +15,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import settings
 from app.services.llm_params import RESERVED_NAMES, ParamDef, apply_to_body, resolve
-from app.services.routing import FailoverEndpoint, attempts_for, requested_model
+from app.services.routing import (
+    NO_MODEL_REASON,
+    FailoverEndpoint,
+    attempts_for,
+    requested_model,
+    side_call_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -562,9 +568,14 @@ async def side_call(
 
     attempts = attempts_for(chain, named)
     failed: list[dict[str, str]] = []
+    status_code = 0
     for attempt_no, attempt in enumerate(attempts):
         candidate = attempt.candidate
-        model = attempt.model or "gpt-4"
+        model = side_call_model(attempt.model, body_json)
+        if not model:
+            logger.info("%s: endpoint '%s' skipped (%s)", section, candidate.endpoint_name, NO_MODEL_REASON)
+            failed.append({"endpoint": candidate.endpoint_name, "model": "", "error": NO_MODEL_REASON})
+            continue
         configured = params(candidate, model)
         body = apply_to_body(build(candidate, model), configured)
         # The pipeline owns streaming for a call it makes itself: a configured

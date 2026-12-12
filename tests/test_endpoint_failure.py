@@ -1180,7 +1180,10 @@ class TestALexiconCompile:
 
         await self._compile(client, api_key)
 
-        assert upstream.sent == [("driver", "gpt-4"), ("driver", "test-model")]
+        # The compile names no model and the default endpoint has no Default
+        # Model, so it takes the model the request named (0.55.1; it was
+        # 'gpt-4' before). The second call is the main reply.
+        assert upstream.sent == [("driver", "test-model"), ("driver", "test-model")]
         assert len(await _lexicon_books(await _me(client))) == 1
 
     async def test_a_reply_that_cannot_be_read_is_written_into_the_reply(
@@ -1604,16 +1607,18 @@ class TestACantripDraft:
         client, _, api_key = admin_client
         from app.services.admin import update_admin_settings
 
-        driver = await _endpoint(client, "Driver", "driver")
+        # The draft names no model, so it goes out on the endpoint's Default
+        # Model while the main reply keeps the model it named; only the draft's
+        # model fails. The reason carries brackets: it is the upstream's.
+        driver = await _endpoint(client, "Driver", "driver", default_model="draft-default")
         put = await client.put("/api/settings", json={
             "default_endpoint_id": driver["id"], "cantrip_auto_install_enabled": True,
         })
         assert put.status_code == 200, put.text
         await update_admin_settings({"assistant_cantrip_auto_install_allowed": True})
-        # The draft names no model, and this endpoint has no Default Model, so
-        # the call goes out as 'gpt-4' as it always has. The reason carries
-        # brackets: it is the upstream's.
-        upstream = _Upstream(httpx_mock, "driver", failing={("driver", "gpt-4"): 500}, reason="quota [spent]")
+        upstream = _Upstream(
+            httpx_mock, "driver", failing={("driver", "draft-default"): 500}, reason="quota [spent]"
+        )
 
         resp = await client.post(PATH, json={"model": "test-model", "stream": False, "messages": [
             {"role": "user", "content": "Please <CANTRIP:a dice roller>"},

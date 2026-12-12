@@ -624,7 +624,7 @@ class TestPassengerPipeline:
         assert resp.status_code == 200
         assert resp.json()["choices"][0]["message"]["content"] == (
             "The tavern door swings open.\n\n[OOC: GitV: A Passenger call (tag 'tool_use') failed: "
-            "model 'gpt-4' failed on endpoint 'Tools' (HTTP 500: out of credits). "
+            "model 'test-model' failed on endpoint 'Tools' (HTTP 500: out of credits). "
             "The script that asked for it got nothing.]"
         )
 
@@ -649,7 +649,7 @@ class TestPassengerPipeline:
         assert resp.headers["content-type"].startswith("text/event-stream")
         assert _sse_text(resp) == (
             "The tavern door swings open.\n\n[OOC: GitV: A Passenger call (tag 'tool_use') failed: "
-            "model 'gpt-4' failed on endpoint 'Tools' (HTTP 500: out of credits). "
+            "model 'test-model' failed on endpoint 'Tools' (HTTP 500: out of credits). "
             "The script that asked for it got nothing.]"
         )
 
@@ -874,7 +874,10 @@ class TestCantripTester:
         synthetic body marked sandbox: rows are recorded but excluded from
         default aggregates."""
         client, _, _ = admin_client
-        await _make_endpoint(client, "Tools", "psg.test", role_tag="tool_use")
+        # The Tester's synthetic body names no model, so the endpoint needs a
+        # Default Model: a Passenger call with no model anywhere is not sent
+        # (0.55.1; it went out as 'gpt-4' before).
+        await _make_endpoint(client, "Tools", "psg.test", role_tag="tool_use", default_model="npc-model")
         httpx_mock.add_response(url="http://psg.test/v1/chat/completions",
                                 json=_upstream("tested npc"))
         resp = await client.post("/api/cantrips/test", json={

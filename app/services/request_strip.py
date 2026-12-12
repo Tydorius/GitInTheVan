@@ -151,6 +151,20 @@ def normalize_for_hash(text: str, patterns: list[re.Pattern[str]] | None) -> str
     return apply_strip_patterns(text, patterns)
 
 
+def _strip_forward_text(text: str, patterns: list[re.Pattern[str]]) -> str:
+    """`text` with the forward rules removed, or `text` itself when none matched.
+
+    `apply_strip_patterns` also collapses blank-line runs and trims the ends,
+    which suits a hash or a reply but not a message that is sent on: run on
+    every message, it rewrote a card's layout and a prefill's trailing space
+    in messages no rule matched. That tidying now happens only where a rule
+    removed something.
+    """
+    if not any(pattern.search(text) for pattern in patterns):
+        return text
+    return apply_strip_patterns(text, patterns)
+
+
 def strip_forward_messages(
     messages: list[dict[str, Any]] | None,
     patterns: list[re.Pattern[str]],
@@ -173,7 +187,7 @@ def strip_forward_messages(
             continue
         content = msg.get("content", "")
         if isinstance(content, str):
-            new_content = apply_strip_patterns(content, patterns)
+            new_content = _strip_forward_text(content, patterns)
             if new_content != content:
                 changed.append(index)
             new_msg = dict(msg)
@@ -188,7 +202,7 @@ def strip_forward_messages(
                     and isinstance(part.get("text"), str)
                     and part["text"]
                 ):
-                    new_text = apply_strip_patterns(part["text"], patterns)
+                    new_text = _strip_forward_text(part["text"], patterns)
                     if new_text != part["text"]:
                         part_changed = True
                         new_part = dict(part)

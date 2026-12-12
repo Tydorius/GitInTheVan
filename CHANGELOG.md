@@ -2,6 +2,29 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.55.1]
+
+Fixes **Fetch from provider** on OpenAI-compatible endpoints, and the findings of an adversarial review of 0.45.2–0.55.0: a call sent with a model nobody chose, steps that failed without a word, a strip rule that rewrote messages it did not match, and two tests that guarded nothing.
+
+### Fixed
+
+- **Fetch from provider returned nothing for an endpoint whose provider is `openai_compatible` or `custom_openai`.** Since 0.45.2 every endpoint with a provider asked LiteLLM for its models, and LiteLLM does not know these two names (`'openai_compatible' is not a valid LlmProviders`), so the list was empty whatever URL was entered. They now ask the server itself at `{base}/v1/models`, as an endpoint with no provider does. Chat requests were not affected.
+  - Any other provider still asks LiteLLM first, and when LiteLLM has nothing for it the same `/v1/models` request is tried before the list falls back to the endpoint's saved models.
+- **Fetch from provider returned nothing for an endpoint with no API key.** The model request carried `Authorization: Bearer ` with nothing after it, which the HTTP client refuses, so a keyless server (llama-swap, a LAN gateway) always came back empty. Such an endpoint now gets no Authorization header, as its chat requests already did.
+- **A call with no model is no longer sent as `gpt-4`.** A lexicon compile, a summary, a map stage's check, a cantrip draft, a Passenger call or a verification judge that named no model, on an endpoint with no Default Model, went out asking for `gpt-4`. On a provider without that model it failed, with a note blaming `gpt-4`; on OpenAI it answered, at gpt-4's price, and nothing said so. Since 0.55.0 a lexicon compile starts on the default endpoint, the one least likely to carry a Default Model, so this reached every compile on such a setup.
+  - **Such a call now takes the model the player's request named**, which is right for the endpoint the main reply uses. When the call goes to another endpoint and that model is wrong there, the note names the model that was sent. **Set a Default Model on the endpoint** to give its calls a model of their own.
+  - With no model in the request either (the Cantrip Tester's sample request, say), nothing is sent, the endpoint's linked failover is tried, and the note says why: `… failed: endpoint 'Local' failed (no model was named for it, the request named none, and the endpoint has no Default Model). Nothing was written.]`
+- **A verification run or a Navigator cantrip pass that crashes now says so in the reply.** The error was logged, and the reply went out unchecked, or without the cantrips' changes, looking as if it had been through them. It now carries `[OOC: GitV: Verification could not finish (…). The reply was not checked.]`, or `The pre-navigator cantrips` / `The post-navigator cantrips could not finish (…). The reply was sent without them.`
+- **A streamed request whose verification settings cannot be read says so.** Verification was skipped with nothing logged and nothing in the reply. It is now logged, and the reply carries `Verification could not run: its settings could not be read (…). The reply was not checked.` Nothing is said when the player forced verification on or off with a command tag.
+- **A `forward` strip rule no longer rewrites messages it does not match.** With any forward rule set, every message in every request had its blank-line runs collapsed and its ends trimmed: a card's layout was lost, an assistant prefill lost the trailing space the model continues from, and the Debug "Request Strip" step listed every message as changed. Only a message a rule matched is tidied now.
+- **A failover link's model reaches only the endpoint it links to.** A map stage or a Passenger call that picks its endpoints by tag tries each tagged endpoint in turn. When one of them linked to an endpoint that is now disabled, the next tagged endpoint was sent the model meant for the disabled one, and the failure note blamed it.
+- **The Assistant's lorebook dry run uses the real context window.** It always budgeted for 8,192 tokens, ignoring the Context Window set on the endpoint or the model (0.54.0), and reported entries as cut that the live request injects. It now budgets as the main reply does, on the default endpoint and its Default Model, and its first result says which window it used.
+
+### Tests
+
+- `test_summarization_degraded_does_not_poison_cache` never reached the code it is named for: its stand-in summary lacked `message_count`, the summarizer raised before the branch, and the catch-all returned. It passed with that branch disabled. The stand-in is complete now, and the test checks that the summarizer was reached.
+- The 0.54.0 fix that sends each failover endpoint its own Default Model on a request that names no model could be deleted with every test passing: the proxy-path tests used an API key bound to an endpoint, the one route where it makes no difference. A test on the user's own GitV key, the one setup hands out, now covers it.
+
 ## [0.55.0] - 2026-12-10
 
 Failure-behaviour release. What happens when a call fails was decided by the endpoint's Role Tag: any failure moved the request to the next endpoint with the same tag, and a request whose every attempt had failed came back as an HTTP 503. Both are replaced. An endpoint now answers for itself, its own settings say what a failure does, and a failure the player needs to see arrives as the chat reply.

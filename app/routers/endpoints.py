@@ -511,44 +511,18 @@ async def list_endpoint_models(
 
     models: list[str] = []
 
-    if endpoint.provider:
+    # GitInTheVan's own provider names for "an OpenAI-style server at this URL"
+    # mean nothing to LiteLLM (`'openai_compatible' is not a valid LlmProviders`),
+    # so they go straight to the server's own /v1/models. Any other provider asks
+    # LiteLLM first, and falls back to the same probe when LiteLLM has nothing:
+    # a provider name LiteLLM does not know must not empty the list.
+    if endpoint.provider and endpoint.provider not in _DIRECT_PROBE_PROVIDERS:
         try:
             models = await _list_models_litellm(endpoint.provider, endpoint.api_key, endpoint.base_url)
         except Exception as exc:
             logger.warning("Model list via litellm failed: %s", exc)
-    else:
-        try:
-            import httpx
-
-            from app.services.proxy import _build_upstream_url
-
-            # Built by hand this used to be `{base_url}{api_base_path}/models`,
-            # which appends to the *chat* path when api_base_path ends in
-            # `/chat/completions` -- an OpenWebUI endpoint was probed at
-            # `/api/chat/completions/models`, got the SPA's HTML back with a 200,
-            # and failed to parse. "Fetch from provider" returned nothing and
-            # said nothing. `_build_upstream_url` already handles this shape.
-            models_url = _build_upstream_url(
-                endpoint.base_url, "/v1/models", endpoint.api_base_path or ""
-            )
-            headers = {"Authorization": f"Bearer {endpoint.api_key}"}
-            timeout = httpx.Timeout(15.0, connect=10.0)
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                resp = await client.get(models_url, headers=headers)
-
-            if resp.status_code == 200:
-                data = resp.json()
-                raw_models = data.get("data", data) if isinstance(data, dict) else data
-                if isinstance(raw_models, list):
-                    for m in raw_models:
-                        if isinstance(m, dict):
-                            mid = m.get("id", "")
-                            if mid:
-                                models.append(mid)
-                        elif isinstance(m, str):
-                            models.append(m)
-        except Exception as exc:
-            logger.warning("Model list failed: %s", exc)
+    if not models:
+        models = await _list_models_direct(endpoint)
 
     # Fall back to what the user has already named rather than returning nothing
     # when the probe fails -- an endpoint behind a firewall still has a usable
@@ -559,6 +533,53 @@ async def list_endpoint_models(
         models = [endpoint.default_model]
 
     return ModelListResponse(models=sorted(set(models)))
+
+
+_DIRECT_PROBE_PROVIDERS = frozenset({"openai_compatible", "custom_openai"})
+
+
+async def _list_models_direct(endpoint: Endpoint) -> list[str]:
+    """Ask the endpoint's own server for its models at `{base}/v1/models`."""
+    models: list[str] = []
+    try:
+        import httpx
+
+        from app.services.proxy import _build_upstream_url
+        from app.services.upstream import auth_headers
+
+        # Built by hand this used to be `{base_url}{api_base_path}/models`,
+        # which appends to the *chat* path when api_base_path ends in
+        # `/chat/completions` -- an OpenWebUI endpoint was probed at
+        # `/api/chat/completions/models`, got the SPA's HTML back with a 200,
+        # and failed to parse. "Fetch from provider" returned nothing and
+        # said nothing. `_build_upstream_url` already handles this shape.
+        models_url = _build_upstream_url(
+            endpoint.base_url, "/v1/models", endpoint.api_base_path or ""
+        )
+        # A keyless endpoint (llama-swap, a LAN gateway) gets no Authorization
+        # header: httpx refuses `Bearer ` with nothing after it, and the probe
+        # came back empty on every such endpoint.
+        headers = auth_headers(endpoint.api_key)
+        timeout = httpx.Timeout(15.0, connect=10.0)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(models_url, headers=headers)
+
+        if resp.status_code == 200:
+            data = resp.json()
+            raw_models = data.get("data", data) if isinstance(data, dict) else data
+            if isinstance(raw_models, list):
+                for m in raw_models:
+                    if isinstance(m, dict):
+                        mid = m.get("id", "")
+                        if mid:
+                            models.append(mid)
+                    elif isinstance(m, str):
+                        models.append(m)
+        else:
+            logger.warning("Model list from %s returned HTTP %s", models_url, resp.status_code)
+    except Exception as exc:
+        logger.warning("Model list failed: %s", exc)
+    return models
 
 
 def _strip_provider_prefix(model_id: str, provider: str) -> str:

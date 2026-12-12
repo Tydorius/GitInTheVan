@@ -452,7 +452,10 @@ class TestVerificationAndSummarizationFixes:
             summarization_endpoint_id="ep-1",
             summarization_model="gpt-4",
         )
-        existing = SimpleNamespace(boundary_hash="old-hash", summary="old summary")
+        # `message_count` is read before the summarizer is called. Without it the
+        # stub raised AttributeError, `maybe_summarize`'s catch-all returned, and
+        # the test passed without reaching the branch it is named for.
+        existing = SimpleNamespace(boundary_hash="old-hash", summary="old summary", message_count=0)
         body_json = {
             "messages": [
                 {"role": "user", "content": "msg 1 " * 20},
@@ -465,7 +468,10 @@ class TestVerificationAndSummarizationFixes:
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
 
+        summarizer_calls: list[bool] = []
+
         async def fake_summarize(*args, **kwargs):
+            summarizer_calls.append(True)
             kwargs["body_json"]["_gitv_summarizer_degraded"] = True
             return "old summary"
 
@@ -479,6 +485,7 @@ class TestVerificationAndSummarizationFixes:
         ):
             await maybe_summarize(body_json, "user-1", "chat-1")
 
+        assert summarizer_calls, "the summarizer was never reached"
         mock_save.assert_not_awaited()
 
 

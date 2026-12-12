@@ -10,6 +10,18 @@ import httpx
 from app.services.upstream import _resolve_proxy_override, extract_response_text
 from app.services.verification import run_verification_loop
 
+
+def _note_stage_crashed(body_json: dict[str, Any], stage: str, exc: Exception, consequence: str) -> None:
+    """A response stage that raised is logged and the reply goes on, and the
+    player is told: a reply that skipped verification or a cantrip pass must
+    not look like one that went through it."""
+    from app.services.upstream import _note_detail, _queue_failure_note
+
+    _queue_failure_note(
+        body_json,
+        f"{stage} could not finish ({_note_detail(f'{type(exc).__name__}: {exc}')}). {consequence}",
+    )
+
 logger = logging.getLogger(__name__)
 
 
@@ -335,8 +347,11 @@ async def _apply_post_driver_processing(
             from app.services.debug import debug_capture_response
             debug_capture_response(body_json, "pre_navigator_cantrips", "Pre-Navigator Cantrips",
                 detail="No changes")
-    except Exception:
+    except Exception as exc:
         logger.exception("Pre-navigator cantrip processing failed")
+        _note_stage_crashed(
+            body_json, "The pre-navigator cantrips", exc, "The reply was sent without them."
+        )
 
     try:
         from app.services.forbidden_words import scan_response
@@ -401,8 +416,11 @@ async def _apply_post_navigator_processing(
             from app.services.debug import debug_capture_response
             debug_capture_response(body_json, "post_navigator_cantrips", "Post-Navigator Cantrips",
                 detail="No changes")
-    except Exception:
+    except Exception as exc:
         logger.exception("Post-navigator cantrip processing failed")
+        _note_stage_crashed(
+            body_json, "The post-navigator cantrips", exc, "The reply was sent without them."
+        )
 
     return response_data
 
@@ -464,8 +482,9 @@ async def finalize_response(
                         vresult.retries_used,
                         sum(len(c.violations) for c in vresult.check_history),
                     )
-            except Exception:
+            except Exception as exc:
                 logger.exception("Verification loop failed, returning original response")
+                _note_stage_crashed(body_json, "Verification", exc, "The reply was not checked.")
 
         if run_response_capture:
             from app.services.response_tags import process_response_capture
@@ -482,8 +501,11 @@ async def finalize_response(
                 response_data = await post_nav_fn(
                     response_data, body_json, user_id, req_headers
                 )
-            except Exception:
+            except Exception as exc:
                 logger.exception("Post-navigator processing failed")
+                _note_stage_crashed(
+                    body_json, "The post-navigator cantrips", exc, "The reply was sent without them."
+                )
 
         if (pre_nav_skipped or post_nav_skipped) and body_json.get("_gitv_debug") is not None:
             from app.services.debug import debug_capture_response

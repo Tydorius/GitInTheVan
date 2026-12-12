@@ -364,7 +364,7 @@ async def check_response(
         failed: list[dict[str, str]] = []
 
         from app.services.debug_metrics import error_message
-        from app.services.routing import attempts_for
+        from app.services.routing import NO_MODEL_REASON, attempts_for, side_call_model
         from app.services.upstream import _fallback_notice, _note_detail, _note_failed_call, _note_fallback
 
         # The judge model on the configured endpoint, then what that endpoint
@@ -372,7 +372,13 @@ async def check_response(
         # the same attempts the main reply would make.
         for attempt_no, attempt in enumerate(attempts_for(candidates)):
             candidate = attempt.candidate
-            judge_model = attempt.model or model or "gpt-4"
+            judge_model = side_call_model(attempt.model or model, body_json)
+            if not judge_model:
+                last_detail = "no model"
+                failed.append({
+                    "endpoint": candidate.endpoint_name, "model": "", "error": NO_MODEL_REASON,
+                })
+                continue
             params = resolve_judge_params_for_candidate(
                 user_param_layer or [], candidate, judge_model, rule
             )

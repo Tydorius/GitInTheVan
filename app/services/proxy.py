@@ -1239,8 +1239,18 @@ async def _forward_request_impl(
                 verification_on = await is_verification_enabled(
                     user_id, body_json.get("_gitv_tags"), body_json=body_json
                 )
-            except Exception:
+            except Exception as exc:
                 verification_on = False
+                logger.exception("Could not read the verification settings for a streamed request")
+                # The player forcing verification on makes the lookup moot.
+                if cmd_overrides.get("verify") is not True:
+                    from app.services.upstream import _note_detail, _queue_failure_note
+
+                    _queue_failure_note(
+                        body_json,
+                        "Verification could not run: its settings could not be read "
+                        f"({_note_detail(f'{type(exc).__name__}: {exc}')}). The reply was not checked.",
+                    )
 
         if cmd_overrides.get("verify") is False:
             verification_on = False

@@ -167,7 +167,7 @@ class TestOnTheProxyPath:
     over, because Alpha links to it. Both have the Default Model retry off,
     so the only model each is sent is the one this file is about."""
 
-    async def _key_on_alpha(self, client) -> str:
+    async def _alpha_linked_to_beta(self, client) -> list[str]:
         ids = []
         for name, url, priority in (("Alpha", URL_A, 1), ("Beta", URL_B, 2)):
             resp = await client.post("/api/endpoints", json={
@@ -179,17 +179,29 @@ class TestOnTheProxyPath:
         # Since 0.55.0 an endpoint hands over only to the endpoint its user linked.
         linked = await client.put(f"/api/endpoints/{ids[0]}", json={"failover_endpoint_id": ids[1]})
         assert linked.status_code == 200, linked.text
-        key = await client.post("/api/api-keys", json={"label": "test", "endpoint_id": ids[0]})
-        assert key.status_code == 201, key.text
-        return key.json()["api_key"]
+        return ids
 
     async def _models_sent(
-        self, admin_client, monkeypatch, httpx_mock, body: dict[str, Any]
+        self, admin_client, monkeypatch, httpx_mock, body: dict[str, Any], *, user_key: bool = False
     ) -> tuple[list[str], list[str]]:
-        """(the model on the wire, the model each attempt was recorded against)."""
-        client, _, _ = admin_client
-        await _set_settings((await client.get("/api/auth/me")).json()["id"], debug_mode=False)
-        key = await self._key_on_alpha(client)
+        """(the model on the wire, the model each attempt was recorded against).
+
+        By default the request comes in on an API key bound to Alpha. With
+        `user_key` it comes in on the user's own GitV key with Alpha as the
+        default endpoint: the key setup hands out, and the one route where
+        routing fills a nameless request's model in before the chain is walked.
+        """
+        client, _, own_key = admin_client
+        user_id = (await client.get("/api/auth/me")).json()["id"]
+        await _set_settings(user_id, debug_mode=False)
+        ids = await self._alpha_linked_to_beta(client)
+        if user_key:
+            await _set_settings(user_id, default_endpoint_id=ids[0])
+            key = own_key
+        else:
+            bound = await client.post("/api/api-keys", json={"label": "test", "endpoint_id": ids[0]})
+            assert bound.status_code == 201, bound.text
+            key = bound.json()["api_key"]
         httpx_mock.add_response(url=f"{URL_A}/v1/chat/completions", status_code=502, json={"error": {"message": "down"}})
         httpx_mock.add_response(url=f"{URL_B}/v1/chat/completions", json=OK)
 
@@ -215,6 +227,17 @@ class TestOnTheProxyPath:
 
     async def test_a_request_that_names_no_model_gets_each_endpoint_s_default(self, admin_client, monkeypatch, httpx_mock):
         wire, recorded = await self._models_sent(admin_client, monkeypatch, httpx_mock, {})
+
+        assert wire == ["alpha", "beta"]
+        assert recorded == ["alpha", "beta"]
+
+    async def test_on_the_user_s_own_key_a_nameless_request_gets_each_endpoint_s_default(
+        self, admin_client, monkeypatch, httpx_mock
+    ):
+        """On this key routing writes Alpha's Default Model into the body. The
+        backup must still get its own, not Alpha's: the API-key case above
+        passes whether or not the proxy records what the client named."""
+        wire, recorded = await self._models_sent(admin_client, monkeypatch, httpx_mock, {}, user_key=True)
 
         assert wire == ["alpha", "beta"]
         assert recorded == ["alpha", "beta"]

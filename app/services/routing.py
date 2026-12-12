@@ -85,6 +85,23 @@ def requested_model(body_json: dict[str, Any]) -> str:
     return named if named is not None else body_json.get("model") or ""
 
 
+# Why an attempt with no model is not made. `attempts_for` leaves the model
+# blank when nothing named one and the endpoint has no Default Model. A call
+# GitInTheVan makes itself then takes the model the player's request named
+# (`side_call_model`); with none there either, it is not sent. Such an attempt
+# used to go out as `gpt-4`, a model nobody chose -- failing on z.ai with a
+# note naming gpt-4, or answering on OpenAI at gpt-4's price.
+NO_MODEL_REASON = (
+    "no model was named for it, the request named none, and the endpoint has no Default Model"
+)
+
+
+def side_call_model(attempt_model: str, body_json: dict[str, Any] | None) -> str:
+    """The model a call GitInTheVan makes itself sends: the attempt's, else the
+    one the player's request named, else "" (and the attempt is not made)."""
+    return attempt_model or (requested_model(body_json) if body_json else "")
+
+
 @dataclass
 class Attempt:
     """One try on one endpoint with one model, as `attempts_for` orders them."""
@@ -105,7 +122,9 @@ def attempts_for(chain: list[FailoverEndpoint], named: str = "") -> list[Attempt
     and it is not the model just tried -- `retry_with_default_model`, the
     endpoint's own "on failure" setting. The endpoint linked as its failover
     comes next. `chain` is in link order with each endpoint once, as
-    `_build_failover_chain` leaves it. Every call walks this list: the main
+    `_build_failover_chain` leaves it, or as `with_failover_links` leaves
+    several starts, where one start follows another without a link between
+    them. Every call walks this list: the main
     reply, the verification retry and the tool rounds through
     `forward_llm_chain`; the summarizers, a lexicon compile, a map stage's
     check and the Assistant through `side_call`; the judge, a map stage's
@@ -113,7 +132,18 @@ def attempts_for(chain: list[FailoverEndpoint], named: str = "") -> list[Attempt
     """
     attempts: list[Attempt] = []
     for idx, candidate in enumerate(chain):
-        handed_over = chain[idx - 1].failover_model if idx > 0 else ""
+        # Only an endpoint that links to this one hands its model over. A chain
+        # built from several starts (a map stage or a Passenger call picking by
+        # tag) puts the next start after an endpoint whose link resolved to
+        # nothing -- a disabled failover -- and that link's model is not this
+        # endpoint's to send.
+        previous = chain[idx - 1] if idx > 0 else None
+        handed_over = (
+            previous.failover_model
+            if previous is not None and previous.failover_endpoint_id
+            and previous.failover_endpoint_id == candidate.endpoint_id
+            else ""
+        )
         first = handed_over or named or candidate.model
         attempts.append(Attempt(candidate, first))
         if candidate.retry_with_default_model and candidate.default_model and candidate.default_model != first:

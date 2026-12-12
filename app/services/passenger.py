@@ -210,7 +210,7 @@ class PassengerHandler:
         summary = ""
         # Every attempt that failed, as the note the player gets names it.
         failed: list[dict[str, str]] = []
-        from app.services.routing import attempts_for
+        from app.services.routing import NO_MODEL_REASON, attempts_for, side_call_model
 
         # The model the script named, then what each endpoint allows on
         # failure -- its Default Model, the endpoint it links to -- the same
@@ -218,7 +218,13 @@ class PassengerHandler:
         for attempt_no, attempt in enumerate(attempts_for(chain, model)):
             candidate = attempt.candidate
             started = time.monotonic()
-            call_model = attempt.model or "gpt-4"
+            call_model = side_call_model(attempt.model, self.body_json)
+            if not call_model:
+                failed.append({
+                    "endpoint": candidate.endpoint_name, "model": "", "error": NO_MODEL_REASON,
+                })
+                last_error = "no_model"
+                continue
             configured = self._layers(candidate, call_model)
             url = _build_upstream_url(
                 candidate.base_url, "/v1/chat/completions", candidate.api_base_path or ""

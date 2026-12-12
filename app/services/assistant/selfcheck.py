@@ -420,18 +420,41 @@ async def _dry_run_lorebook(ctx: Any, args: dict[str, Any]) -> list[CheckResult]
     if not all_entries:
         return [CheckResult("dry_run_lorebook", True, "No entries to evaluate: the lorebook(s) selected are empty")]
 
+    # Budgeted as the main reply would be: the default endpoint's window, or
+    # its Default Model's entry's. With an empty body and no endpoint this was
+    # always the 8,192-token fallback, and the dry run reported entries as cut
+    # that the live request injects.
+    budget_note = ""
     try:
+        from app.services.routing import _resolve_user_default_endpoint, model_context_windows
+
         percent, window_override = await budget_service.load_budget_config(ctx.user_id)
-        window = budget_service.estimate_context_window({}, window_override)
+        async with async_session() as db:
+            endpoint = await _resolve_user_default_endpoint(db, ctx.user_id)
+            endpoint_window = (endpoint.context_window or 0) if endpoint else 0
+            model_windows = model_context_windows(endpoint) if endpoint else {}
+            model = (endpoint.default_model or "") if endpoint else ""
+            endpoint_name = endpoint.name if endpoint else ""
+        window, source = budget_service.context_window_and_source(
+            {}, window_override, endpoint_window, model_windows, model
+        )
         total_budget_chars = int(window * percent / 100.0 * 4) if percent > 0 else 0
-    except Exception:
+        budget_note = (
+            f"Budgeted at {percent:g}% of a {window}-token window ({source}"
+            + (f", endpoint '{endpoint_name}'" if endpoint_name else "")
+            + (f", model '{model}'" if model else "")
+            + ")"
+            if percent > 0 else "No lorebook budget is set: every matched entry fits"
+        )
+    except Exception as exc:
         total_budget_chars = 0
+        budget_note = f"The budget could not be read ({type(exc).__name__}: {exc}); evaluated without one"
 
     matched = match_entries(messages, all_entries, total_budget_chars)
     matched_ids = {m.entry_id for m in matched}
     conversation_text = _extract_conversation_text(messages)
 
-    results: list[CheckResult] = []
+    results: list[CheckResult] = [CheckResult("budget", True, budget_note)]
     running_tokens = 0
     for position, m in enumerate(matched, start=1):
         content_tokens = budget_service.estimate_tokens(m.content) if m.content else 0
