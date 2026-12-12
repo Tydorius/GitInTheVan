@@ -234,6 +234,7 @@ time, the banner returns even if you dismissed the first one.</p>
 <p>The sidebar on the left navigates to all management pages. The logo is at the top and the logout button is at the bottom. The sidebar is responsive — on narrow screens it collapses to a hamburger menu.</p>
 <p><img alt="Dashboard Diagnostic Result" src="media/gitv-dashboard-diagnostic-result-example.png"></p>
 <p>The <strong>Diagnostics</strong> tool runs an automated check of your endpoints and configuration. It reports connectivity, model availability, and configuration issues. Run it whenever a connection is not working as expected.</p>
+<p>The connection test sends one short request to the endpoint, to the same address a real chat uses, with its Default Model. It passes only when the endpoint answers. A rate limit (429) or a gateway timeout (504) counts as reachable. A 404 fails and names the URL it tried, which usually means the Base URL or API Base Path is wrong (see <a href="#endpoints">API Base Path</a>). Any other status fails with the endpoint's own reason.</p>
 <h3 id="debug-tab">Debug Tab</h3>
 <p><em>Available to all users. Enable Debug Mode in Settings first.</em></p>
 <p>The <strong>Debug</strong> tab sits beside <strong>Overview</strong> at the top of the Dashboard. It
@@ -435,28 +436,32 @@ backup — <strong>Failover endpoint</strong> does.</p>
 </table>
 <p><strong>WARNING</strong>: Content bypass may violate your provider's Terms of Service. Use at your own risk.</p>
 <h3 id="api-base-path">API Base Path</h3>
-<p>The API base path determines how URLs are constructed when forwarding requests:</p>
+<p>The API Base Path goes after the Base URL in every request to the endpoint: chat, streaming, Passenger calls, verification, map stages, <strong>Fetch from provider</strong> and the Diagnostics test. Left blank, it means <code>/v1</code>. A value you enter replaces <code>/v1</code>, with nothing added or removed. This applies to the <strong>Custom (raw passthrough)</strong> and <strong>OpenAI-Compatible</strong> providers alike.</p>
 <table>
 <thead>
 <tr>
-<th>Provider Type</th>
+<th>Server</th>
 <th>Base Path</th>
-<th>Example</th>
+<th>Chat goes to</th>
+<th>Models are listed from</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Standard OpenAI-compatible</td>
-<td><em>(blank, defaults to /v1)</em></td>
-<td><code>https://api.openai.com/v1/chat/completions</code></td>
+<td>Standard OpenAI-compatible (llama-swap, vLLM, LM Studio)</td>
+<td><em>(blank, means /v1)</em></td>
+<td><code>http://host:8080/v1/chat/completions</code></td>
+<td><code>http://host:8080/v1/models</code></td>
 </tr>
 <tr>
 <td>OpenWebUI</td>
 <td><code>/api</code></td>
 <td><code>https://your-provider.com/api/chat/completions</code></td>
+<td><code>https://your-provider.com/api/models</code></td>
 </tr>
 </tbody>
 </table>
+<p>Put the path here, not on the end of the Base URL: a Base URL ending in <code>/v1</code> with this field blank sends requests to <code>/v1/v1/…</code>. Pasting a full URL into Base URL splits it for you. Upgrading to 0.55.1 moved a trailing <code>/v1</code> off any OpenAI-compatible endpoint's Base URL into this field, so those endpoints kept their address.</p>
 <hr>
 <p><a id="cantrips"></a></p>
 <h2 id="5-cantrips">5. Cantrips</h2>
@@ -530,6 +535,7 @@ backup — <strong>Failover endpoint</strong> does.</p>
 <li><strong>The code is always safety-scanned</strong>, whichever format it arrived as. Critical findings block the import until you choose to proceed anyway; warnings are shown after the import.</li>
 <li><strong>Nothing in a file can make the import fail.</strong> A position, timeout or other setting this version does not recognise becomes its default. A bare script carries no position, so it runs Pre-Driver until you set one.</li>
 <li><strong>A file that is JSON but not a cantrip file</strong> (a lorebook export, for instance) is refused with a reason rather than imported as code.</li>
+<li><strong>You are told when the script expects an endpoint you don't have.</strong> A script that passes a Role Tag to <code>context.passenger.call</code> was written against an endpoint carrying that tag. If none of your enabled endpoints has it, the import says so, with the model the script asks for if it names one, for example: <em>Cantrip 'KoK Chronicle' uses Role Tag 'validation' and asks for model 'gemma4:12b', but none of your enabled endpoints has that tag.</em> Create an endpoint with that Role Tag (a Custom tag works) that serves the model, or change the tag in the script. Until you do, those calls go to your default endpoint. Creating a cantrip from pasted code, and installing one from a content pack, check the same way. The script is read, not run, so a tag it works out while running is not found.</li>
 </ol>
 <p>To install from a git repository or a linked folder, use <a href="#content-packs">Content Packs</a> instead. A cantrip keeps its reserved tokens, user data prefixes and standing-card-edits setting through a pack as well as through Import.</p>
 <p>The card footer displays the active pipeline positions, execution order, and timeout.</p>
@@ -866,7 +872,10 @@ function); purely synchronous scripts are unaffected.</p>
 <li><strong>Endpoint resolution by tag</strong>: the call goes to your enabled endpoints
   carrying that role tag, in priority order. Each of them then follows its
   own <a href="#on-failure">On Failure</a> settings — its Default Model, its failover
-  endpoint. An empty or unmatched tag falls back to your default endpoint.</li>
+  endpoint. An empty or unmatched tag falls back to your default endpoint.
+  If a call with an unmatched tag then fails, its note says so: <em>No enabled
+  endpoint has Role Tag 'validation', so it went to your default endpoint
+  instead.</em></li>
 <li><strong>A wait is a wait</strong>: a call you never <code>await</code> cannot deliver its result.
   Results are capped at 64 KB (truncated with a marker).</li>
 <li><strong>Fully instrumented</strong>: every attempt appears in the Debug timeline
@@ -1558,6 +1567,7 @@ another user's rows are invisible.</p>
 <p>This lets a shared world-setting lorebook remain active across the whole chain while a stage-specific cantrip runs only once.</p>
 <h3 id="import-and-export">Import and Export</h3>
 <p>Maps export as a single JSON file containing all stages, resource contents, and configuration. Imported maps create copies of embedded lorebooks and cantrips owned by the importing user, so maps are fully self-contained.</p>
+<p>Endpoints are not part of the export. A stage keeps its <strong>Endpoint Tag</strong>, and an embedded cantrip keeps the Role Tags its Passenger calls use. When none of your enabled endpoints carries one of those tags, the import lists it, so you can create an endpoint with that Role Tag or change the tag afterwards. Until then that stage, or those calls, run on your default endpoint.</p>
 <p>Maps also keep version history like every other resource type: every update and delete stores the previous version (all stages and their attachments), and the <strong>History</strong> button lists them. A restore recreates the stages and attachments; if a stage referenced an endpoint, cantrip or lorebook that no longer exists, the restore drops that reference and says so in its notes rather than recreating wiring that can never load.</p>
 <p><img alt="Map Import" src="media/gitv-maps-edit-4.png"></p>
 <p>When importing, choose a <strong>Resource Handling</strong> mode:</p>
