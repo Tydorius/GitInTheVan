@@ -2,7 +2,7 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
-## [0.55.1]
+## [0.55.1] - 2026-12-12
 
 Fixes **OpenAI-compatible endpoints**, whose chat requests ignored the API Base Path and whose Fetch from provider returned nothing. It also fixes the findings of an adversarial review of 0.45.2–0.55.0: a call sent with a model nobody chose, steps that failed without a word, a strip rule that rewrote messages it did not match, and two tests that guarded nothing. Imports now say when something you import expects an endpoint you don't have.
 
