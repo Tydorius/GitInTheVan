@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import async_session
 from app.models.conversation_hash import ConversationHash
 from app.models.memory import Memory
-from app.services.messages import extract_text
+from app.services.messages import extract_text, without_trailing_system
 
 logger = logging.getLogger(__name__)
 
@@ -78,8 +78,14 @@ async def resolve_conversation(
     compute_hash. Must be the same set record_post_hash received, or the two
     hash sides stop matching.
 
+    Trailing system messages are set aside first (0.55.2): a client that puts
+    a system message after the player's (Saucepan's post-history slot) would
+    otherwise hash a different slice every turn and start a new chat each time.
+    record_post_hash sets them aside the same way.
+
     Returns (internal_chat_id, is_new).
     """
+    messages = without_trailing_system(messages)
     if len(messages) < 2:
         return await _create_new_conversation(user_id)
 
@@ -137,8 +143,11 @@ async def record_post_hash(
     strip_patterns: the same compiled hash-scope set resolve_conversation
     used for this request -- the anchor normalizes identically to the next
     request's pre-hash (0.52.0, N1).
+
+    Trailing system messages are left out, as resolve_conversation leaves them
+    out (0.55.2).
     """
-    post_hash = compute_hash(messages, window, strip_patterns)
+    post_hash = compute_hash(without_trailing_system(messages), window, strip_patterns)
 
     if not post_hash:
         return ""

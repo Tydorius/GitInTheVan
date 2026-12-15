@@ -19,6 +19,25 @@ def extract_text(content: Any) -> str:
     return str(content) if content else ""
 
 
+def without_trailing_system(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages up to and including the newest non-system message.
+
+    Some clients put a system message after the player's message: Saucepan's
+    post-history prompt does, and so does any "author's note at depth 0". Code
+    that treats the last message as the player's -- chat identity, a cantrip's
+    ``last_message`` -- reads the conversation through this, so that trailing
+    instruction is not mistaken for the turn. A list that is all system
+    messages (or empty) comes back unchanged.
+    """
+    end = len(messages)
+    while end > 0 and isinstance(messages[end - 1], dict) and messages[end - 1].get("role") in (
+        "system",
+        "developer",
+    ):
+        end -= 1
+    return messages[:end] if end else messages
+
+
 def inject_into_system_message(messages: list[dict[str, Any]], block: str) -> list[dict[str, Any]]:
     """Append ``block`` to the first system message, or prepend a new system message.
 

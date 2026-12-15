@@ -172,20 +172,138 @@ def debug_capture_response(
     })
 
 
+def compact_trace(data: dict[str, Any]) -> dict[str, Any]:
+    """Store a trace without the copies it repeats (0.55.2). Changes ``data`` in place.
+
+    Two kinds of repetition made a trace several megabytes:
+
+    - **Cantrip source.** Every cantrip that fired carried its whole code, and a
+      cantrip that runs before and after the reply carried it twice. The code
+      moves into ``run.code_by_hash``, once per distinct version; each cantrip
+      entry keeps its ``code_hash``.
+    - **Stage snapshots.** A stage's ``messages_before`` is, by construction, the
+      previous stage's ``messages_after`` (the first stage's is
+      ``original_messages``), and a stage that changed nothing has
+      ``messages_after`` equal to its ``messages_before``. Those copies become
+      ``messages_before_elided`` / ``messages_after_elided`` markers.
+
+    ``expand_trace`` puts everything back, so every reader still sees the full
+    shape. A trace stored before 0.55.2 has no markers and expands to itself.
+    """
+    run = data.get("run")
+    if isinstance(run, dict):
+        by_hash: dict[str, str] = dict(run.get("code_by_hash") or {})
+        for entry in run.get("cantrips") or []:
+            code = entry.get("code") if isinstance(entry, dict) else None
+            if not code:
+                continue
+            from app.services.debug_metrics import code_fingerprint
+
+            key = entry.get("code_hash") or code_fingerprint(code)
+            entry["code_hash"] = key
+            by_hash.setdefault(key, code)
+            del entry["code"]
+        if by_hash:
+            run["code_by_hash"] = by_hash
+
+    prev = data.get("original_messages")
+    for stage in data.get("stages") or []:
+        before, after = stage.get("messages_before"), stage.get("messages_after")
+        if before is None and after is None:
+            if stage.get("messages_dropped"):
+                prev = None
+            continue
+        if before is not None and prev is not None and before == prev:
+            stage["messages_before"] = None
+            stage["messages_before_elided"] = True
+        if after is not None and before is not None and after == before:
+            stage["messages_after"] = None
+            stage["messages_after_elided"] = True
+        prev = after
+    return data
+
+
+def expand_trace(data: dict[str, Any]) -> dict[str, Any]:
+    """Undo ``compact_trace``. Changes ``data`` in place and returns it.
+
+    A cantrip whose code was not kept (dropped by the size limit) gets ``code``
+    of ``""`` and keeps its ``code_hash``; ``run.code_dropped`` says why.
+    """
+    run = data.get("run")
+    if isinstance(run, dict) and ("code_by_hash" in run or run.get("code_dropped")):
+        by_hash = run.pop("code_by_hash", None) or {}
+        for entry in run.get("cantrips") or []:
+            if isinstance(entry, dict) and entry.get("triggered") and "code" not in entry:
+                entry["code"] = by_hash.get(entry.get("code_hash", ""), "")
+
+    prev = data.get("original_messages")
+    for stage in data.get("stages") or []:
+        if stage.pop("messages_before_elided", False):
+            stage["messages_before"] = prev
+        if stage.pop("messages_after_elided", False):
+            stage["messages_after"] = stage.get("messages_before")
+        after = stage.get("messages_after")
+        if after is not None:
+            prev = after
+        elif stage.get("messages_dropped"):
+            prev = None
+    return data
+
+
+def _shed_snapshot(stages: list[dict[str, Any]], idx: int) -> int:
+    """Drop the snapshot stage ``idx`` produced, wherever it is stored.
+
+    In a compacted trace a snapshot is stored once and shared: it is stage
+    ``idx``'s ``messages_after`` and the next stage's ``messages_before`` (and,
+    through any stages that changed nothing, theirs too). Blanking stage
+    ``idx`` alone would only move the copy onto the next stage. So the stage
+    loses both snapshots, every following stage that changed nothing loses
+    both, and the first stage that did change loses its ``messages_before``
+    (``messages_before_dropped``) and keeps its own result. Returns how many
+    stages lost a snapshot.
+    """
+    if stages[idx].get("messages_dropped"):
+        return 0
+    stages[idx]["messages_before"] = None
+    stages[idx]["messages_after"] = None
+    stages[idx]["messages_dropped"] = True
+    count = 1
+    for stage in stages[idx + 1:]:
+        before, after = stage.get("messages_before"), stage.get("messages_after")
+        if before is None and after is None:
+            if stage.get("messages_dropped"):
+                break
+            continue  # a response stage: not part of the message chain
+        if after == before:
+            stage["messages_before"] = None
+            stage["messages_after"] = None
+            stage["messages_dropped"] = True
+            count += 1
+            continue
+        stage["messages_before"] = None
+        stage["messages_before_dropped"] = True
+        count += 1
+        break
+    return count
+
+
 async def _serialize_pipeline(pipeline_data: dict[str, Any]) -> str:
     """Serialize a trace, bounding it by the admin size cap.
 
-    Reasoning and response content are no longer truncated at capture time --
-    a comparison built on silently clipped text is worse than no comparison.
-    The bound is applied to the whole serialized trace instead, and when it
-    bites it is *recorded*: the trace grows a `truncated` marker naming what was
-    dropped and why, so a missing stage is visible rather than mysterious.
+    Reasoning and response content are not truncated at capture time -- a
+    comparison built on silently clipped text is worse than no comparison. The
+    trace is stored compacted (``compact_trace``), and the bound is applied to
+    the compacted size. When it bites it is *recorded*: the trace grows a
+    `truncated` marker naming what was dropped and why.
 
-    Per-stage message snapshots are shed first. They are the storage hot spot --
-    the full message list is stored twice per stage -- and they are the most
-    reconstructible, since the stage before and after still carry theirs.
+    Shed order (0.55.2): cantrip source first -- it is the same on every run of
+    an unchanged cantrip, its ``code_hash`` stays, and the cantrip itself holds
+    the current version -- then per-stage message snapshots, largest first, then
+    stage metadata/content.
     """
-    blob = json.dumps(pipeline_data, default=str)
+    full = json.loads(json.dumps(pipeline_data, default=str))
+    trimmed = compact_trace(json.loads(json.dumps(full)))
+    blob = json.dumps(trimmed)
 
     from app.services.admin import get_caps
     try:
@@ -198,76 +316,82 @@ async def _serialize_pipeline(pipeline_data: dict[str, Any]) -> str:
     if len(blob) <= cap_bytes:
         return blob
 
-    trimmed = json.loads(blob)
-    stages = trimmed.get("stages", [])
+    reasons: list[str] = []
+    run = full.get("run") if isinstance(full.get("run"), dict) else None
+    code_versions = 0
+    if run is not None:
+        code_versions = len({
+            e.get("code_hash") or e.get("code") for e in run.get("cantrips") or []
+            if isinstance(e, dict) and e.get("code")
+        })
+        if code_versions:
+            for entry in run.get("cantrips") or []:
+                if isinstance(entry, dict) and entry.get("code"):
+                    entry.pop("code", None)
+            run["code_dropped"] = True
+            reasons.append(
+                f"the source of {code_versions} cantrip version(s) was not kept "
+                "(each cantrip's code hash was)"
+            )
+            trimmed = compact_trace(json.loads(json.dumps(full)))
+            blob = json.dumps(trimmed)
 
-    def _stage_weight(stage: dict[str, Any], keys: tuple[str, ...]) -> int:
-        return sum(
-            len(json.dumps(stage.get(k), default=str))
-            for k in keys
-            if stage.get(k)
-        )
-
-    # 0.42.0 (Request 5): shed PROGRESSIVELY, largest stage first,
-    # re-checking the estimate after each drop. Previously every stage's
-    # snapshots went the moment the cap was crossed, destroying the whole
-    # timeline's diff to save a few KB.
-    def _shed_progressively(keys: tuple[str, ...], marker_key: str) -> int:
-        """Drop per-stage payload in `keys` largest-first until the
-        estimated size fits. Returns how many stages were shed."""
-        approx = len(blob) + 300  # headroom for the truncated marker text
-        candidates = sorted(
-            ((i, _stage_weight(s, keys)) for i, s in enumerate(stages)
-             if any(s.get(k) for k in keys)),
+    stages = full.get("stages", [])
+    total_stages = len(stages)
+    shed_stages = 0
+    if len(blob) > cap_bytes:
+        # Largest stage first, measured in its compacted cost: a stage whose
+        # snapshots were elided costs almost nothing and is never worth shedding.
+        compact_stages = trimmed.get("stages", [])
+        weights = sorted(
+            (
+                (i, len(json.dumps(compact_stages[i].get("messages_before")))
+                 + len(json.dumps(compact_stages[i].get("messages_after"))))
+                for i, s in enumerate(stages)
+                if s.get("messages_before") is not None or s.get("messages_after") is not None
+            ),
             key=lambda pair: pair[1],
             reverse=True,
         )
-        shed_count = 0
-        for idx, weight in candidates:
-            if approx <= cap_bytes:
+        for idx, weight in weights:
+            if len(blob) <= cap_bytes or weight <= 8:
                 break
-            stage = stages[idx]
-            for k in keys:
-                stage[k] = None if "messages" in k else ""
-            stage[marker_key] = True
-            approx -= weight
-            shed_count += 1
-        return shed_count
+            shed_stages += _shed_snapshot(stages, idx)
+            trimmed = compact_trace(json.loads(json.dumps(full)))
+            blob = json.dumps(trimmed)
+        if shed_stages:
+            reasons.append(
+                f"message snapshots of {shed_stages} of {total_stages} stage(s) were "
+                "dropped, largest first"
+            )
 
-    total_stages = len(stages)
-    shed_stages = _shed_progressively(
-        ("messages_before", "messages_after"), "messages_dropped"
-    )
-
-    blob = json.dumps(trimmed, default=str)
     if len(blob) > cap_bytes:
         # Still over: the cantrip payloads or reasoning are themselves
-        # oversized. Tier two drops stage metadata/content, progressively
-        # too, keeping the run block and stage headers -- what the
-        # comparison view needs -- and says so.
-        shed_meta = _shed_progressively(
-            ("metadata", "content_before", "content_after"), "metadata_dropped"
-        )
-        blob = json.dumps(trimmed, default=str)
+        # oversized. Drop stage metadata/content, keeping the run block and
+        # stage headers -- what the comparison view needs.
+        for stage in stages:
+            if stage.get("metadata") or stage.get("content_before") or stage.get("content_after"):
+                stage["metadata"] = {"dropped": "oversized"}
+                stage["content_before"] = ""
+                stage["content_after"] = ""
+                stage["metadata_dropped"] = True
+        reasons.append("then the metadata/content of every stage")
+        trimmed = compact_trace(json.loads(json.dumps(full)))
+        blob = json.dumps(trimmed)
 
     trimmed["truncated"] = True
-    reason = (
-        f"Trace was over the {cap_kb} KB admin limit. "
-        f"Message snapshots of {shed_stages} of {total_stages} stage(s) were "
-        "dropped, largest first"
-    )
+    reason = f"Trace was over the {cap_kb} KB admin limit: " + "; ".join(reasons) + "."
     if len(blob) > cap_bytes:
-        reason += f", then metadata/content of {shed_meta} stage(s)"
-        for stage in stages:
-            stage["metadata"] = {"dropped": "oversized"}
-            stage["content_before"] = ""
-            stage["content_after"] = ""
-        blob = json.dumps(trimmed, default=str)
-    reason += ". Reasoning, cantrip output and metrics are intact."
+        reason += f" It is still {len(blob) // 1024} KB, over the limit."
+    else:
+        reason += " Reasoning, cantrip output and metrics are intact."
     trimmed["truncated_reason"] = reason
-    blob = json.dumps(trimmed, default=str)
+    blob = json.dumps(trimmed)
 
-    logger.info("Debug trace exceeded %d KB cap; %d stage(s) shed", cap_kb, shed_stages)
+    logger.info(
+        "Debug trace exceeded %d KB cap; code dropped=%s, %d stage(s) shed, stored %d KB",
+        cap_kb, bool(code_versions), shed_stages, len(blob) // 1024,
+    )
     return blob
 
 
@@ -474,6 +598,8 @@ def _serialize_exchange(e: DebugExchange) -> dict[str, Any]:
 
     if "stages" not in pipeline_data:
         pipeline_data = _migrate_legacy_pipeline(pipeline_data)
+    else:
+        expand_trace(pipeline_data)
 
     # A schema-1 trace predates the run block. Fill an empty one rather than
     # leaving the key absent, so every consumer -- UI, export, comparison --

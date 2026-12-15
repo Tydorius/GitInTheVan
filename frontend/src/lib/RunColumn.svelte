@@ -296,7 +296,11 @@
           <details>
             <summary>Messages</summary>
             <div class="sub">Before</div>
-            <pre>{formatMessages(stage.messages_before)}</pre>
+            {#if stage.messages_before_dropped}
+              <div class="muted">Not kept: the stage before this one lost its snapshot to the trace size limit.</div>
+            {:else}
+              <pre>{formatMessages(stage.messages_before)}</pre>
+            {/if}
             <div class="sub">After</div>
             <pre>{formatMessages(stage.messages_after)}</pre>
           </details>

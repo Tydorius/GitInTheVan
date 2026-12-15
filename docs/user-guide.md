@@ -684,6 +684,9 @@ endpoint path.
 Cantrips have access to the JanitorAI context object:
 
 ```javascript
+// Your newest message. A system message the platform puts after it
+// (Saucepan's post-history prompt) is not it: that one is still in
+// context.chat.last_messages, with role "system".
 const lastMessage = context.chat.last_message;
 const messageCount = context.chat.message_count;
 
@@ -1979,6 +1982,15 @@ you will recognise later; **Delete** removes one; **Clear All** empties the list
 
 A run close to being pruned is marked *near eviction — save it to keep it*.
 
+**Large runs.** Each run is stored within the *Max Size Per Debug Run* limit your
+administrator sets. A run stores each cantrip's code once, and a message snapshot only
+where a stage changed the messages. When a run is still over the limit, the cantrips'
+source code goes first: each cantrip keeps its code hash, so Compare still shows that
+the code changed, but not the line-by-line diff. Then the largest message snapshots go.
+The run says what it lost, and a stage without its snapshots says *Message snapshots
+were dropped to fit the trace size limit*. A request carrying a lot of lore, plus big
+cantrips like the KoK kit's, needs about 2,500 KB to keep every snapshot.
+
 ### Run detail
 
 **Metrics.** Tokens (split into prompt and completion), how many tokens the
@@ -2258,6 +2270,12 @@ end of the line:
 
 Keep that one on **Hash only** — the note exists so the model avoids the banned words;
 stripping it from the outgoing request would defeat the feature.
+
+**A system message after yours needs no rule.** Some platforms put a system message
+after your newest message: Saucepan's post-history prompt does, and so does an
+author's note at depth 0. GitInTheVan leaves trailing system messages out when it
+recognizes the conversation, so the chat keeps its id from turn to turn. (Before
+0.55.2, every turn started a new chat.)
 
 ![Conversation Matching settings](media/gitv-settings-conversation-matching.png)
 
@@ -2853,7 +2871,7 @@ the cap (see the rule-22 design note in the project docs).
 | Max Verification Rule | **25 KB** | A verification rule's prompt/instructions size |
 | Max Lorebook | **500 KB** | A lorebook and its entries |
 | Max Saved Debug Runs | **10** / user | Runs pinned as comparison baselines (pruning exempts them) |
-| Max Size Per Debug Run | **512 KB** | Serialized trace cap; per-stage snapshots shed first and the run is marked truncated |
+| Max Size Per Debug Run | **512 KB** | Stored size of one Debug run. Over it, cantrip source goes first (its hash stays), then the largest message snapshots, and the run is marked truncated |
 | Max Snapshots Per Object | **20** | Edit/delete history per resource (manual pins are never pruned) |
 | Metrics Retention | **30 days** | Token-metrics rows, pruned at startup and every 6 hours |
 | URL Blocklist | *(empty)* | Domains user content may not reference and endpoints may not target |

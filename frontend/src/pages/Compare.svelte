@@ -354,7 +354,9 @@
                     <GitvLink type="cantrip" id={c.id} label={c.name} />
                     <code class="muted">{c.baseline_hash} → {c.other_hash}</code>
                   </div>
-                  {#if c.diff?.hunks?.length}
+                  {#if c.code_unavailable}
+                    <div class="muted">No line-by-line diff: a trace over the size limit keeps each cantrip's code hash, not its code.</div>
+                  {:else if c.diff?.hunks?.length}
                     <details><summary>Code diff</summary>
                       <pre class="diffpre">{#each c.diff.hunks as h}{#each h.baseline as l}<span class="del">- {l}</span>{'\n'}{/each}{#each h.other as l}<span class="ins">+ {l}</span>{'\n'}{/each}{/each}</pre>
                     </details>

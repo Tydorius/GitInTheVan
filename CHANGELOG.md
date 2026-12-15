@@ -2,6 +2,17 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.55.2] - Unreleased
+
+Fixes two things found on **Saucepan**: a system message after the player's started a new chat every turn, and Debug runs too big to show their own stages.
+
+### Fixed
+
+- **A system message after the player's no longer starts a new chat every turn.** Saucepan's post-history slot puts a system message after the player's newest message. GitInTheVan recognizes a chat by hashing the messages before the player's, and it took that system message as the player's. So the hash never matched from one turn to the next, every request got a new chat id, turn 2 included, and chat_data, memories and summaries started empty each time. Trailing system messages are now left out on both sides of the match. A chat without one hashes exactly as before.
+- **A cantrip's `context.chat.last_message` is the player's message again** when a system message follows it. It was that instruction: on Saucepan, KoK's cantrips were reading the 15 KB post-history prompt as what the player said. `context.chat.last_messages` still lists every message, with its role.
+- **Debug runs keep their stages.** A run stored every fired cantrip's whole source code on every request, twice for a cantrip that runs both before and after the reply, plus two full copies of the messages for every stage. A KoK request on Saucepan came to about 10 MB. The size limit then dropped the snapshots and metadata of nearly every stage, and the run still stored 2.9 MB, because it never trimmed the code. Now a run stores each cantrip version's code once, and a message snapshot only where a stage changed the messages. When it's still over the limit, the code goes first (its hash stays), then the largest snapshots. The stored run stays within the limit, or says it couldn't. On the same request a 2,000 KB limit keeps 27 of its 30 stage snapshots, where before it kept none at any limit below 3 MB. Older runs read as before.
+- **Compare no longer shows a code diff against missing code.** When a run kept a cantrip's hash but not its source, it says so instead of showing the whole cantrip as added or removed.
+
 ## [0.55.1] - 2026-12-12
 
 Fixes **OpenAI-compatible endpoints**, whose chat requests ignored the API Base Path and whose Fetch from provider returned nothing. It also fixes the findings of an adversarial review of 0.45.2–0.55.0: a call sent with a model nobody chose, steps that failed without a word, a strip rule that rewrote messages it did not match, and two tests that guarded nothing. Imports now say when something you import expects an endpoint you don't have.

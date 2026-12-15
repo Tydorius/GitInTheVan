@@ -621,7 +621,10 @@ endpoint path.</p>
 <p><em>The cantrip editor with Reserved Tokens and User Data Prefixes, captured 2026-11-21.</em></p>
 <h3 id="cantrip-context-api">Cantrip Context API</h3>
 <p>Cantrips have access to the JanitorAI context object:</p>
-<pre><code class="language-javascript">const lastMessage = context.chat.last_message;
+<pre><code class="language-javascript">// Your newest message. A system message the platform puts after it
+// (Saucepan's post-history prompt) is not it: that one is still in
+// context.chat.last_messages, with role &quot;system&quot;.
+const lastMessage = context.chat.last_message;
 const messageCount = context.chat.message_count;
 
 // A turn counter that only ever goes up, unlike message_count:
@@ -1708,6 +1711,14 @@ you want to keep needs <strong>Save</strong> — saved runs are exempt from prun
 what the save-slot counter at the top refers to. <strong>Rename</strong> gives a run a label
 you will recognise later; <strong>Delete</strong> removes one; <strong>Clear All</strong> empties the list.</p>
 <p>A run close to being pruned is marked <em>near eviction — save it to keep it</em>.</p>
+<p><strong>Large runs.</strong> Each run is stored within the <em>Max Size Per Debug Run</em> limit your
+administrator sets. A run stores each cantrip's code once, and a message snapshot only
+where a stage changed the messages. When a run is still over the limit, the cantrips'
+source code goes first: each cantrip keeps its code hash, so Compare still shows that
+the code changed, but not the line-by-line diff. Then the largest message snapshots go.
+The run says what it lost, and a stage without its snapshots says <em>Message snapshots
+were dropped to fit the trace size limit</em>. A request carrying a lot of lore, plus big
+cantrips like the KoK kit's, needs about 2,500 KB to keep every snapshot.</p>
 <h3 id="run-detail">Run detail</h3>
 <p><strong>Metrics.</strong> Tokens (split into prompt and completion), how many tokens the
 pipeline injected, total time, pipeline overhead — the share of the wall clock
@@ -1933,6 +1944,11 @@ end of the line:</p>
 </code></pre>
 <p>Keep that one on <strong>Hash only</strong> — the note exists so the model avoids the banned words;
 stripping it from the outgoing request would defeat the feature.</p>
+<p><strong>A system message after yours needs no rule.</strong> Some platforms put a system message
+after your newest message: Saucepan's post-history prompt does, and so does an
+author's note at depth 0. GitInTheVan leaves trailing system messages out when it
+recognizes the conversation, so the chat keeps its id from turn to turn. (Before
+0.55.2, every turn started a new chat.)</p>
 <p><img alt="Conversation Matching settings" src="media/gitv-settings-conversation-matching.png"></p>
 <p><em>The Conversation Matching card with the JanitorAI example rule added, captured 2026-11-25.</em></p>
 <p>With no rules configured, conversation matching behaves exactly as before. When you
@@ -2554,7 +2570,7 @@ the cap (see the rule-22 design note in the project docs).</p>
 <tr>
 <td>Max Size Per Debug Run</td>
 <td><strong>512 KB</strong></td>
-<td>Serialized trace cap; per-stage snapshots shed first and the run is marked truncated</td>
+<td>Stored size of one Debug run. Over it, cantrip source goes first (its hash stays), then the largest message snapshots, and the run is marked truncated</td>
 </tr>
 <tr>
 <td>Max Snapshots Per Object</td>

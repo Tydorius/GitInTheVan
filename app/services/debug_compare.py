@@ -202,7 +202,15 @@ def _diff_cantrips(baseline: dict, other: dict) -> dict[str, Any]:
                 **_cantrip_ref(oc),
                 "baseline_hash": bc.get("code_hash", ""),
                 "other_hash": oc.get("code_hash", ""),
-                "diff": _diff_text(bc.get("code", ""), oc.get("code", "")),
+                # A trace over the size limit keeps the hash but not the
+                # source (0.55.2); a diff against "" would show the whole
+                # cantrip as added or removed.
+                "code_unavailable": not (bc.get("code") and oc.get("code")),
+                "diff": (
+                    _diff_text(bc.get("code", ""), oc.get("code", ""))
+                    if bc.get("code") and oc.get("code")
+                    else {"identical": False, "hunks": [], "similarity": 0.0, "granularity": "none"}
+                ),
             })
 
         if bc.get("data_changes") != oc.get("data_changes"):

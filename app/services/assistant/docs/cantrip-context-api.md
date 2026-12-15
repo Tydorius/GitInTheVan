@@ -5,7 +5,7 @@ The `context` object surface available to cantrip JavaScript, and the sandbox it
 ## JanitorAI-compatible surface
 
 ```
-context.chat.last_message       - string, the last message
+context.chat.last_message       - string, the newest message that is not a trailing system message (0.55.2)
 context.chat.last_messages      - array of {message: string} objects
 context.chat.message_count      - number of messages
 context.chat.conversation_id    - conversation identifier

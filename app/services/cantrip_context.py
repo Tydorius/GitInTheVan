@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.services.lorebook import append_user_tail
-from app.services.messages import extract_text
+from app.services.messages import extract_text, without_trailing_system
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +164,12 @@ def build_context(
         # documented JanitorAI shape) are unaffected.
         last_messages.append({"message": text, "role": msg.get("role", "")})
 
-    last_message = last_messages[-1]["message"] if last_messages else ""
+    # The player's turn, not a client instruction placed after it (0.55.2):
+    # Saucepan's post-history prompt is a system message after the player's,
+    # and scripts read last_message as what the player just said.
+    # last_messages still lists every message, roles included.
+    turn = without_trailing_system(messages)
+    last_message = _extract_text(turn[-1].get("content", "")) if turn else ""
     message_count = len(messages)
     message_created_at = datetime.now(UTC).isoformat()
 
