@@ -2,7 +2,7 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
-## [0.55.2] - Unreleased
+## [0.55.2] - 2026-12-14
 
 Fixes two things found on **Saucepan**: a system message after the player's started a new chat every turn, and Debug runs too big to show their own stages.
 
