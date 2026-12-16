@@ -348,7 +348,14 @@ def _convert_to_sse(
             yield make_chunk(status_text)
 
         if reasoning and preserve_thinking:
-            yield make_chunk(reasoning)
+            # The upstream kept its reasoning apart from the reply; the
+            # client gets one content stream, so the reasoning goes out
+            # inside a think block that chat clients fold away. Sent bare,
+            # it read as part of the reply.
+            if reasoning.lstrip().startswith("<think>"):
+                yield make_chunk(reasoning)
+            else:
+                yield make_chunk(f"<think>\n{reasoning.strip()}\n</think>\n")
 
         if simulated_speed > 0 and content:
             words = content.split(" ")

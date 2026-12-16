@@ -2,6 +2,15 @@
 
 All notable changes to GitInTheVan are documented in this file.
 
+## [0.55.3] - 2026-12-15
+
+Fixes reasoning showing up as part of the reply, and makes Debug downloads a tenth of the size.
+
+### Fixed
+
+- **A model's reasoning no longer shows up as part of the reply.** GitInTheVan holds a streamed reply until it is complete, so it can extract memories and run its checks, then replays it to your client. When the endpoint returned the reasoning apart from the reply (OpenWebUI and llama.cpp do, for models such as Gemma 4), the replay sent that reasoning as plain text in front of the reply, with nothing to tell the client it was reasoning. It now goes inside a `<think>` block, which chat clients fold away. With **Preserve Thinking** off, it is still left out entirely.
+- **A Debug run's JSON download no longer repeats the prompt for every stage.** Each stage records the messages before and after it, and the download wrote all of them in full: on a 12,000-token request with a 53 KB prompt that was 1.9 MB, for a run stored in 190 KB. A snapshot that is the same as an earlier one is now one line naming the stage where it last changed, with the snapshot's hash, and a `*_unchanged_since` field holding that stage's number. The same download is now 198 KB. The run as stored and as shown in Debug is unchanged. The export version is now 2.
+
 ## [0.55.2] - 2026-12-14
 
 Fixes two things found on **Saucepan**: a system message after the player's started a new chat every turn, and Debug runs too big to show their own stages.

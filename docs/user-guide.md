@@ -2082,6 +2082,12 @@ writes nothing, a sandbox is a scenario you keep.
 
 **Export .md** and **Export .json** save a run — or a whole comparison — to a
 file. The JSON export is the full trace, which is what to attach to a bug report.
+A message snapshot that is the same as an earlier one is written once. Each later
+copy is a single line, such as
+`Unchanged since stage 9 (Dynamic Lorebook Injection), sha 1a2b3c4d5e6f`, and
+the stage's `messages_before_unchanged_since` or `messages_after_unchanged_since`
+field holds that stage's number (0 means `original_messages`). A run whose prompt
+changes in only a few stages downloads at a tenth of the size or less.
 
 ---
 
@@ -2209,7 +2215,7 @@ These settings affect how responses are delivered. Streaming responses are buffe
 
 - **Run Response Checks on Streams**: Run the forbidden-words scan and pre-/post-Navigator cantrips on buffered streaming responses (on by default). The response is already buffered, so these cost only the checks themselves; turn this off to deliver the response the moment memory extraction finishes.
 - **GITV Status Block**: Includes a `<think><gitv>` status block before the response showing pipeline activity
-- **Preserve Thinking**: Include the LLM's reasoning/thought process in the final response
+- **Preserve Thinking**: Include the LLM's reasoning/thought process in the final response. It is sent inside a `<think>` block ahead of the reply, which chat clients fold away or hide
 - **Simulated Streaming Speed**: When the response is buffered (verification or response checks), simulate streaming output at this speed (tokens/min, 0 = instant)
 
 ### Conversation Summarization

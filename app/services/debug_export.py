@@ -3,7 +3,9 @@
 Rendering is server-side so the screen, the Markdown export and the JSON export
 share one implementation and the Markdown is testable. JSON export is lossless:
 the whole serialized exchange including the run block, so it can be re-read
-later, diffed offline, or attached to a bug report.
+later, diffed offline, or attached to a bug report. A message snapshot that is
+the same as an earlier one is written once; later copies become a one-line
+pointer to it (export version 2, see ``_point_at_repeats``).
 
 There is no Markdown library in this project and this does not add one --
 ``packs.py`` builds its README from a plain format string for the same reason.
@@ -11,6 +13,8 @@ There is no Markdown library in this project and this does not add one --
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import logging
 import re
@@ -23,7 +27,15 @@ MARKDOWN_MEDIA = "text/markdown; charset=utf-8"
 
 # Export format version, independent of the trace schema. Bump when the shape of
 # an exported document changes in a way an external reader would notice.
-EXPORT_VERSION = 1
+# 2 (0.55.3): repeated message snapshots are pointers, not copies.
+EXPORT_VERSION = 2
+
+SNAPSHOT_NOTE = (
+    "A stage's messages_before or messages_after that is the same as an earlier "
+    "snapshot is written as a line naming where it last changed; its "
+    "*_unchanged_since field holds that stage's number (0 = original_messages). "
+    "The sha is the first 12 hex digits of the SHA-256 of the snapshot text."
+)
 
 
 def render_exchange(exchange: dict[str, Any], fmt: str) -> tuple[str, str, str]:
@@ -33,7 +45,8 @@ def render_exchange(exchange: dict[str, Any], fmt: str) -> tuple[str, str, str]:
         payload = {
             "export_version": EXPORT_VERSION,
             "kind": "debug_run",
-            "run": exchange,
+            "snapshot_note": SNAPSHOT_NOTE,
+            "run": _point_at_repeats(exchange),
         }
         return json.dumps(payload, indent=2, default=str), JSON_MEDIA, f"{stem}.json"
     return _exchange_markdown(exchange), MARKDOWN_MEDIA, f"{stem}.md"
@@ -47,11 +60,60 @@ def render_comparison(
         payload = {
             "export_version": EXPORT_VERSION,
             "kind": "debug_comparison",
+            "snapshot_note": SNAPSHOT_NOTE,
             "comparison": result,
-            "runs": {r["id"]: r for r in runs},
+            "runs": {r["id"]: _point_at_repeats(r) for r in runs},
         }
         return json.dumps(payload, indent=2, default=str), JSON_MEDIA, "gitv-comparison.json"
     return _comparison_markdown(runs, result), MARKDOWN_MEDIA, "gitv-comparison.md"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def _point_at_repeats(exchange: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``exchange`` whose repeated snapshots are pointers.
+
+    Every stage records the messages before and after it, and most stages
+    change nothing, so a run with a 50 KB prompt wrote that prompt about 35
+    times. Here a snapshot equal to the one before it (hashed, so the
+    comparison is one string compare per stage) becomes
+    ``"Unchanged since stage 9 (Dynamic Lorebook Injection), sha 1a2b3c4d5e6f"``
+    and ``messages_before_unchanged_since`` / ``messages_after_unchanged_since``
+    holds 9. Stage numbers are 1-based, as in the Markdown export; 0 means
+    ``original_messages``. The stored trace and the screen are unaffected.
+    """
+    data = exchange.get("pipeline_data")
+    if not isinstance(data, dict) or not data.get("stages"):
+        return exchange
+    out = dict(exchange)
+    data = copy.deepcopy(data)
+    out["pipeline_data"] = data
+
+    def as_text(snap: Any) -> str:
+        return snap if isinstance(snap, str) else json.dumps(snap, sort_keys=True, default=str)
+
+    prev = data.get("original_messages")
+    prev_hash = _sha(as_text(prev)) if prev is not None else None
+    prev_where, prev_label = 0, "original_messages"
+    for number, stage in enumerate(data["stages"], 1):
+        label = stage.get("label") or stage.get("name") or ""
+        for key in ("messages_before", "messages_after"):
+            snap = stage.get(key)
+            if snap is None:
+                if key == "messages_after" and stage.get("messages_dropped"):
+                    prev, prev_hash = None, None
+                continue
+            digest = _sha(as_text(snap))
+            if prev_hash is not None and digest == prev_hash and as_text(snap) == as_text(prev):
+                where = "original_messages" if prev_where == 0 else f"stage {prev_where} ({prev_label})"
+                stage[key] = f"Unchanged since {where}, sha {digest}"
+                stage[f"{key}_unchanged_since"] = prev_where
+                continue
+            prev, prev_hash = snap, digest
+            prev_where, prev_label = number, label
+    return out
 
 
 # --------------------------------------------------------------------------

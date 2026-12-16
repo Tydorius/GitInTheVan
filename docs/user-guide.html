@@ -1785,7 +1785,13 @@ chat platform that is not expecting a reply never receives one.</p>
 writes nothing, a sandbox is a scenario you keep.</p>
 <h3 id="exporting">Exporting</h3>
 <p><strong>Export .md</strong> and <strong>Export .json</strong> save a run — or a whole comparison — to a
-file. The JSON export is the full trace, which is what to attach to a bug report.</p>
+file. The JSON export is the full trace, which is what to attach to a bug report.
+A message snapshot that is the same as an earlier one is written once. Each later
+copy is a single line, such as
+<code>Unchanged since stage 9 (Dynamic Lorebook Injection), sha 1a2b3c4d5e6f</code>, and
+the stage's <code>messages_before_unchanged_since</code> or <code>messages_after_unchanged_since</code>
+field holds that stage's number (0 means <code>original_messages</code>). A run whose prompt
+changes in only a few stages downloads at a tenth of the size or less.</p>
 <hr>
 <p><a id="metrics"></a></p>
 <h2 id="17-metrics">17. Metrics</h2>
@@ -1881,7 +1887,7 @@ editable at runtime from the Storage page.</p>
 <ul>
 <li><strong>Run Response Checks on Streams</strong>: Run the forbidden-words scan and pre-/post-Navigator cantrips on buffered streaming responses (on by default). The response is already buffered, so these cost only the checks themselves; turn this off to deliver the response the moment memory extraction finishes.</li>
 <li><strong>GITV Status Block</strong>: Includes a <code>&lt;think&gt;&lt;gitv&gt;</code> status block before the response showing pipeline activity</li>
-<li><strong>Preserve Thinking</strong>: Include the LLM's reasoning/thought process in the final response</li>
+<li><strong>Preserve Thinking</strong>: Include the LLM's reasoning/thought process in the final response. It is sent inside a <code>&lt;think&gt;</code> block ahead of the reply, which chat clients fold away or hide</li>
 <li><strong>Simulated Streaming Speed</strong>: When the response is buffered (verification or response checks), simulate streaming output at this speed (tokens/min, 0 = instant)</li>
 </ul>
 <h3 id="conversation-summarization">Conversation Summarization</h3>
